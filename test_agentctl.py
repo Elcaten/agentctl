@@ -460,8 +460,12 @@ class IssueHelperTests(unittest.TestCase):
     def test_systemd_timer_uses_configured_interval(self):
         service, timer = agentctl.systemd_unit_text(60)
         self.assertIn("issue poll", service)
-        self.assertIn("OnUnitActiveSec=60s", timer)
-        self.assertIn("Persistent=true", timer)
+        self.assertIn("OnActiveSec=30s", timer)
+        self.assertIn("OnUnitInactiveSec=60s", timer)
+        self.assertIn("AccuracySec=1s", timer)
+        self.assertNotIn("OnBootSec", timer)
+        self.assertNotIn("OnUnitActiveSec", timer)
+        self.assertNotIn("Persistent", timer)
 
     def test_issue_monitor_policy_allows_only_exact_comment_write(self):
         policy = agentctl.ISSUE_MONITOR_POLICY_YAML

@@ -2265,10 +2265,10 @@ def systemd_unit_text(interval: int) -> tuple[str, str]:
             "Description=Poll GitHub for agentctl issue assignments",
             "",
             "[Timer]",
-            "OnBootSec=30s",
-            f"OnUnitActiveSec={interval}s",
+            "OnActiveSec=30s",
+            f"OnUnitInactiveSec={interval}s",
+            "AccuracySec=1s",
             "RandomizedDelaySec=5s",
-            "Persistent=true",
             "Unit=agentctl-issues.service",
             "",
             "[Install]",
@@ -2306,7 +2306,8 @@ def cmd_issue_enable(args: argparse.Namespace) -> None:
     (SYSTEMD_USER_DIR / "agentctl-issues.service").write_text(service, encoding="utf-8")
     (SYSTEMD_USER_DIR / "agentctl-issues.timer").write_text(timer, encoding="utf-8")
     run(["systemctl", "--user", "daemon-reload"])
-    run(["systemctl", "--user", "enable", "--now", "agentctl-issues.timer"])
+    run(["systemctl", "--user", "enable", "agentctl-issues.timer"])
+    run(["systemctl", "--user", "restart", "agentctl-issues.timer"])
     linger = run_capture(
         ["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
         check=False,
