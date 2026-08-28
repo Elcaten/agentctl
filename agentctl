@@ -25,9 +25,9 @@ from pathlib import Path
 from typing import Any
 
 
-APP_VERSION = "0.7.0"
-CONFIG_SCHEMA_VERSION = 3
-STATE_SCHEMA_VERSION = 3
+APP_VERSION = "0.9.0"
+CONFIG_SCHEMA_VERSION = 4
+STATE_SCHEMA_VERSION = 4
 CONFIG_PATH = Path(
     os.environ.get("AGENTCTL_CONFIG", "~/.config/agentctl/config.json")
 ).expanduser()
@@ -36,12 +36,16 @@ STATE_PATH = Path(
 ).expanduser()
 REMOTE_ROOT = "/sandbox/workspaces"
 LOG_PATH = "/sandbox/.agentctl/agent.log"
+CODEX_EVENTS_PATH = "/sandbox/.agentctl/codex-events.log"
+CODEX_SESSION_ID_PATH = "/sandbox/.agentctl/codex-session-id"
 READY_PATH = "/sandbox/.agentctl/ready"
 FINISHED_PATH = "/sandbox/.agentctl/finished"
 EXIT_CODE_PATH = "/sandbox/.agentctl/exit-code"
 EMPTY_REPO_PATH = "/sandbox/.agentctl/empty-repository"
 PR_URL_PATH = "/sandbox/.agentctl/pr-url"
 NO_CHANGES_PATH = "/sandbox/.agentctl/no-changes"
+GITHUB_VARIABLES_PATH = "/sandbox/.agentctl/github-variables.env"
+GITHUB_ENVIRONMENT_SELECTOR = "AGENTCTL_ENVIRONMENT"
 ISSUE_MONITOR_SANDBOX = "agentctl-issues"
 PROJECT_CONFIG_PATH = ".agent/project.yaml"
 PROJECT_CONFIG_MAX_BYTES = 64 * 1024
@@ -249,6 +253,31 @@ def load_config() -> dict[str, Any]:
     for key in ("org", "assignee"):
         if not config["issues"].get(key):
             raise AgentCtlError(f"Config issue setting {key!r} is required.")
+    if type(config["defaults"].get("github_variables")) is not bool:
+        raise AgentCtlError("Config default 'github_variables' must be a boolean.")
+    for name, project in config["projects"].items():
+        if not isinstance(project, dict):
+            raise AgentCtlError(f"Project {name!r} must be an object.")
+        enabled = project.get("github_variables")
+        if enabled is not None and type(enabled) is not bool:
+            raise AgentCtlError(
+                f"Project {name!r} setting 'github_variables' must be boolean or null."
+            )
+        environment = project.get("github_environment")
+        if environment is not None and (
+            not isinstance(environment, str)
+            or not environment.strip()
+            or "\n" in environment
+            or "\r" in environment
+        ):
+            raise AgentCtlError(
+                f"Project {name!r} setting 'github_environment' must be a nonblank "
+                "single-line string or null."
+            )
+        if enabled is False and environment is not None:
+            raise AgentCtlError(
+                f"Project {name!r} cannot disable GitHub variables and select an environment."
+            )
     cleanup_settings(config)
     return config
 
@@ -599,6 +628,7 @@ def cmd_init(args: argparse.Namespace) -> None:
             "memory": args.memory,
             "model": args.model,
             "providers": args.provider,
+            "github_variables": getattr(args, "github_variables", True),
         },
         "cleanup": {
             "enabled": False,
@@ -637,6 +667,20 @@ def cmd_project_add(args: argparse.Namespace) -> None:
         name = project_name(args.name)
         if name in config["projects"] and not args.force:
             raise AgentCtlError(f"Project '{name}' already exists (use --force to replace)")
+        github_environment = getattr(args, "github_environment", None)
+        if github_environment is not None:
+            github_environment = github_environment.strip()
+            if (
+                not github_environment
+                or "\n" in github_environment
+                or "\r" in github_environment
+            ):
+                raise AgentCtlError("GitHub environment must be a nonblank single line.")
+        github_variables: bool | None = None
+        if getattr(args, "no_github_variables", False):
+            github_variables = False
+        elif github_environment is not None:
+            github_variables = True
         config["projects"][name] = {
             "repo": normalize_repo(args.repo),
             "base_branch": args.base_branch,
@@ -647,19 +691,49 @@ def cmd_project_add(args: argparse.Namespace) -> None:
             "memory": args.memory,
             "model": args.model,
             "providers": args.provider,
+            "github_variables": github_variables,
+            "github_environment": github_environment,
         }
         write_json(CONFIG_PATH, config)
     print(f"Registered project '{name}' ({config['projects'][name]['repo']})")
 
 
 def cmd_project_list(_: argparse.Namespace) -> None:
-    projects = load_config()["projects"]
+    config = load_config()
+    projects = config["projects"]
     if not projects:
         print("No projects registered.")
         return
-    print(f"{'PROJECT':<18} {'REPOSITORY':<38} BASE")
+    print(f"{'PROJECT':<18} {'REPOSITORY':<38} {'BASE':<16} VARIABLES")
     for name, project in sorted(projects.items()):
-        print(f"{name:<18} {project['repo']:<38} {project['base_branch']}")
+        settings = project_github_variable_settings(config, project)
+        if not settings["enabled"]:
+            variables = "disabled"
+        elif settings["source"] == "explicit":
+            variables = f"environment:{settings['environment']} (host)"
+        else:
+            variables = f"environment:{GITHUB_ENVIRONMENT_SELECTOR} (repository)"
+        print(
+            f"{name:<18} {project['repo']:<38} "
+            f"{project['base_branch']:<16} {variables}"
+        )
+
+
+def project_github_variable_settings(
+    config: dict[str, Any], project: dict[str, Any]
+) -> dict[str, Any]:
+    """Resolve project inheritance without fetching any GitHub values."""
+    configured = project.get("github_variables")
+    if configured is None:
+        enabled = bool(config["defaults"].get("github_variables", True))
+    else:
+        enabled = bool(configured)
+    environment = project.get("github_environment")
+    if not enabled:
+        return {"enabled": False, "source": "disabled", "environment": None}
+    if environment:
+        return {"enabled": True, "source": "explicit", "environment": environment}
+    return {"enabled": True, "source": "repository", "environment": None}
 
 
 def project_settings(
@@ -679,6 +753,10 @@ def project_settings(
     merged["providers"] = list(
         dict.fromkeys([*defaults.get("providers", []), *project.get("providers", [])])
     )
+    variable_settings = project_github_variable_settings(config, project)
+    merged["github_variables"] = variable_settings["enabled"]
+    merged["github_environment_source"] = variable_settings["source"]
+    merged["github_environment"] = variable_settings["environment"]
     repository_config = repository_config or {}
     resources = repository_config.get("resources", {})
     for key in ("setup", "check"):
@@ -771,6 +849,160 @@ def build_worker_script() -> str:
     return "mkdir -p /sandbox/.agentctl; exec sleep infinity"
 
 
+def github_variables_exec_environment(project: dict[str, Any]) -> dict[str, str]:
+    """Return only control metadata; GitHub variable values never cross the host."""
+    return {
+        "AGENTCTL_GITHUB_VARIABLES": "1" if project["github_variables"] else "0",
+        "AGENTCTL_GITHUB_ENVIRONMENT_SOURCE": project[
+            "github_environment_source"
+        ],
+        "AGENTCTL_GITHUB_ENVIRONMENT": project.get("github_environment") or "",
+        "AGENTCTL_REPO": project["repo"],
+    }
+
+
+def build_github_variables_generator() -> str:
+    """Build the sandbox-side JSON merger and shell-safe environment writer."""
+    return r'''const fs = require("fs");
+
+function pages(path) {
+  const value = JSON.parse(fs.readFileSync(path, "utf8"));
+  if (!Array.isArray(value)) throw new Error(`Unexpected GitHub response in ${path}`);
+  return value;
+}
+
+function variables(path) {
+  const result = new Map();
+  for (const page of pages(path)) {
+    if (!page || !Array.isArray(page.variables)) {
+      throw new Error(`GitHub variable response in ${path} has no variables array`);
+    }
+    for (const variable of page.variables) {
+      if (!variable || typeof variable.name !== "string" ||
+          typeof variable.value !== "string") {
+        throw new Error(`GitHub returned an invalid variable in ${path}`);
+      }
+      result.set(variable.name, variable.value);
+    }
+  }
+  return result;
+}
+
+const repoVariables = variables(process.env.AGENTCTL_REPO_VARIABLES_JSON);
+let environment = process.env.AGENTCTL_GITHUB_ENVIRONMENT;
+if (process.env.AGENTCTL_GITHUB_ENVIRONMENT_SOURCE === "repository") {
+  environment = repoVariables.get("AGENTCTL_ENVIRONMENT");
+  if (typeof environment !== "string" || environment.trim().length === 0) {
+    throw new Error(
+      "Repository Actions variable AGENTCTL_ENVIRONMENT is required and must not be blank"
+    );
+  }
+  environment = environment.trim();
+  if (environment.includes("\n") || environment.includes("\r")) {
+    throw new Error("Repository Actions variable AGENTCTL_ENVIRONMENT must be one line");
+  }
+  fs.writeFileSync(process.env.AGENTCTL_ENVIRONMENT_RESULT, environment + "\n", {
+    encoding: "utf8", mode: 0o600,
+  });
+}
+
+const merged = variables(process.env.AGENTCTL_ORG_VARIABLES_JSON);
+for (const [name, value] of repoVariables) merged.set(name, value);
+for (const [name, value] of variables(process.env.AGENTCTL_ENV_VARIABLES_JSON)) {
+  merged.set(name, value);
+}
+merged.delete("AGENTCTL_ENVIRONMENT");
+
+const reservedExact = new Set([
+  "BASH_ENV", "BASHOPTS", "CDPATH", "CODEX_HOME", "ENV", "GLOBIGNORE",
+  "HOME", "HOSTNAME", "IFS", "LD_LIBRARY_PATH", "LD_PRELOAD", "LOGNAME",
+  "NODE_OPTIONS", "OLDPWD", "PATH", "PERL5OPT", "PWD", "PYTHONHOME",
+  "PYTHONPATH", "RUBYOPT", "SHELL", "SHELLOPTS", "SHLVL", "SSH_AUTH_SOCK",
+  "TMPDIR", "USER",
+]);
+const reservedPrefixes = [
+  "AGENTCTL_", "CODEX_", "GH_", "GITHUB_", "GIT_CONFIG_", "OPENSHELL_",
+];
+const shellName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const output = [];
+for (const [name, value] of [...merged].sort(([a], [b]) => a.localeCompare(b))) {
+  const upper = name.toUpperCase();
+  if (!shellName.test(name)) {
+    throw new Error(`GitHub variable ${name} is not a valid shell environment name`);
+  }
+  if (reservedExact.has(upper) || reservedPrefixes.some(prefix => upper.startsWith(prefix))) {
+    throw new Error(`GitHub variable ${name} collides with a reserved environment name`);
+  }
+  if (value.includes("\0")) {
+    throw new Error(`GitHub variable ${name} contains a NUL byte`);
+  }
+  const quoted = "'" + value.replaceAll("'", "'\\''") + "'";
+  output.push(`export ${name}=${quoted}`);
+}
+fs.writeFileSync(process.env.AGENTCTL_VARIABLES_OUTPUT, output.join("\n") + "\n", {
+  encoding: "utf8", mode: 0o600,
+});
+'''
+
+
+def build_github_variables_refresh_script() -> str:
+    """Fetch and atomically refresh GitHub Actions variables in a task sandbox."""
+    generator = shlex.quote(build_github_variables_generator())
+    return (
+        "set -euo pipefail; "
+        "mkdir -p /sandbox/.agentctl; chmod 700 /sandbox/.agentctl; "
+        'if [ "${AGENTCTL_GITHUB_VARIABLES:-0}" != "1" ]; then '
+        f"rm -f {GITHUB_VARIABLES_PATH}; exit 0; fi; "
+        'case "${AGENTCTL_GITHUB_ENVIRONMENT_SOURCE:-}" in '
+        "explicit|repository) ;; "
+        '*) echo "Invalid GitHub environment source" >&2; exit 1 ;; esac; '
+        'tmpdir=$(mktemp -d /sandbox/.agentctl/github-variables.XXXXXX); '
+        'trap \'rm -rf "$tmpdir"\' EXIT; umask 077; '
+        'gh api --method GET --paginate --slurp '
+        '"repos/$AGENTCTL_REPO/actions/variables?per_page=100" '
+        '> "$tmpdir/repository.json"; '
+        'if [ "$AGENTCTL_GITHUB_ENVIRONMENT_SOURCE" = "repository" ]; then '
+        'AGENTCTL_REPO_VARIABLES_JSON="$tmpdir/repository.json" '
+        'AGENTCTL_ORG_VARIABLES_JSON="$tmpdir/repository.json" '
+        'AGENTCTL_ENV_VARIABLES_JSON="$tmpdir/repository.json" '
+        'AGENTCTL_ENVIRONMENT_RESULT="$tmpdir/environment" '
+        'AGENTCTL_VARIABLES_OUTPUT="$tmpdir/unused" '
+        f"node -e {generator}; "
+        'AGENTCTL_GITHUB_ENVIRONMENT=$(tr -d "\\r\\n" < "$tmpdir/environment"); '
+        "fi; "
+        'encoded_environment=$(node -p '
+        "'encodeURIComponent(process.env.AGENTCTL_GITHUB_ENVIRONMENT)'); "
+        'gh api --method GET --paginate --slurp '
+        '"repos/$AGENTCTL_REPO/actions/organization-variables?per_page=100" '
+        '> "$tmpdir/organization.json"; '
+        'gh api --method GET --paginate --slurp '
+        '"repos/$AGENTCTL_REPO/environments/$encoded_environment/variables?per_page=100" '
+        '> "$tmpdir/environment.json"; '
+        'AGENTCTL_REPO_VARIABLES_JSON="$tmpdir/repository.json" '
+        'AGENTCTL_ORG_VARIABLES_JSON="$tmpdir/organization.json" '
+        'AGENTCTL_ENV_VARIABLES_JSON="$tmpdir/environment.json" '
+        'AGENTCTL_ENVIRONMENT_RESULT="$tmpdir/environment" '
+        'AGENTCTL_VARIABLES_OUTPUT="$tmpdir/exports" '
+        f"node -e {generator}; "
+        f"mv -f \"$tmpdir/exports\" {GITHUB_VARIABLES_PATH}; "
+        f"chmod 600 {GITHUB_VARIABLES_PATH}; "
+        'printf "agentctl: loaded GitHub variables for environment %s\\n" '
+        '"$AGENTCTL_GITHUB_ENVIRONMENT"'
+    )
+
+
+def github_variables_source_script() -> str:
+    return (
+        'if [ "${AGENTCTL_GITHUB_VARIABLES:-0}" = "1" ]; then '
+        f". {GITHUB_VARIABLES_PATH}; fi; "
+    )
+
+
+def build_variable_scoped_command(command: str) -> str:
+    """Run an untrusted command with build variables in a child shell only."""
+    return github_variables_source_script() + f"exec /bin/bash -lc {shlex.quote(command)}"
+
+
 def build_codex_auth_script() -> str:
     """Materialize Codex OAuth state from OpenShell credential placeholders."""
     return (
@@ -798,22 +1030,100 @@ def build_codex_auth_script() -> str:
     )
 
 
+def build_codex_event_formatter() -> str:
+    """Format codex exec JSONL while retaining its session identifier."""
+    return """\
+const fs = require("fs");
+const readline = require("readline");
+const eventsPath = process.env.AGENTCTL_CODEX_EVENTS_PATH;
+const sessionPath = process.env.AGENTCTL_CODEX_SESSION_ID_PATH;
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+
+function emit(value, stream = process.stdout) {
+  if (typeof value !== "string" || value.length === 0) return;
+  stream.write(value);
+  if (!value.endsWith("\\n")) stream.write("\\n");
+}
+
+function detail(value) {
+  if (typeof value === "string") return value;
+  try { return JSON.stringify(value); } catch { return String(value); }
+}
+
+input.on("line", (line) => {
+  fs.appendFileSync(eventsPath, line + "\\n");
+  let event;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    emit(line, process.stderr);
+    return;
+  }
+
+  if (event.type === "thread.started") {
+    if (typeof event.thread_id !== "string" || event.thread_id.length === 0) {
+      throw new Error("Codex thread.started event did not include thread_id");
+    }
+    fs.writeFileSync(sessionPath, event.thread_id + "\\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    emit("agentctl: Codex session " + event.thread_id);
+    return;
+  }
+
+  const item = event.item || {};
+  if (event.type === "item.started" && item.type === "command_execution") {
+    const command = Array.isArray(item.command) ? item.command.join(" ") : item.command;
+    if (command) emit("$ " + command);
+    return;
+  }
+  if (event.type === "item.completed") {
+    if (item.type === "agent_message" || item.type === "reasoning") {
+      emit(item.text);
+    } else if (item.type === "command_execution") {
+      emit(item.aggregated_output);
+      if (typeof item.exit_code === "number" && item.exit_code !== 0) {
+        emit("agentctl: command exited with status " + item.exit_code, process.stderr);
+      }
+    } else if (item.type === "file_change" && Array.isArray(item.changes)) {
+      const paths = item.changes.map((change) => change.path).filter(Boolean);
+      if (paths.length) emit("agentctl: changed " + paths.join(", "));
+    }
+    return;
+  }
+  if (event.type === "turn.failed" || event.type === "error") {
+    emit("agentctl: Codex " + event.type + ": " + detail(event.error || event.message), process.stderr);
+  }
+});
+"""
+
+
 def build_agent_script() -> str:
     """Build the post-policy Codex process launched inside the sandbox."""
+    event_formatter = shlex.quote(build_codex_event_formatter())
     return (
-        f': > {LOG_PATH}; cd "$AGENTCTL_WORKDIR"; '
+        f': > {LOG_PATH}; : > {CODEX_EVENTS_PATH}; '
+        f'rm -f {CODEX_SESSION_ID_PATH}; cd "$AGENTCTL_WORKDIR"; '
         + build_codex_auth_script()
         + 'trap \'rm -f "$CODEX_HOME/auth.json"\' EXIT; '
         'agent_prompt=$(printf %s "$AGENTCTL_PROMPT_B64" | base64 --decode); '
         'set -o pipefail; '
-        'codex exec --model "$AGENTCTL_MODEL" --sandbox danger-full-access '
-        f'--ephemeral --color never "$agent_prompt" 2>&1 | tee {LOG_PATH}; '
+        '( '
+        + github_variables_source_script()
+        + 'codex exec --model "$AGENTCTL_MODEL" --sandbox danger-full-access '
+        '--json --color never "$agent_prompt" 2>&1 | '
+        f'AGENTCTL_CODEX_EVENTS_PATH={CODEX_EVENTS_PATH} '
+        f'AGENTCTL_CODEX_SESSION_ID_PATH={CODEX_SESSION_ID_PATH} '
+        f'node -e {event_formatter} ) 2>&1 | tee {LOG_PATH}; '
         'status=${PIPESTATUS[0]}; '
         'run_check() { '
         'if [ -z "${AGENTCTL_CHECK_B64:-}" ]; then return 0; fi; '
         'check_command=$(printf %s "$AGENTCTL_CHECK_B64" | base64 --decode) || return $?; '
         'echo "agentctl: running project check: $check_command"; '
-        '/bin/bash -lc "$check_command"; '
+        '( '
+        + github_variables_source_script()
+        + '/bin/bash -lc "$check_command" ); '
         '}; '
         'commit_and_push() { '
         'current_branch=$(git branch --show-current) || return $?; '
@@ -848,6 +1158,24 @@ def build_agent_script() -> str:
         f'commit_and_push 2>&1 | tee -a {LOG_PATH}; status=${{PIPESTATUS[0]}}; fi; '
         f'echo "$status" > {EXIT_CODE_PATH}; '
         f'touch {FINISHED_PATH}'
+    )
+
+
+def build_interactive_agent_script(model: str) -> str:
+    """Build a Codex TUI command that resumes this task when possible."""
+    codex_options = f'--model {shlex.quote(model)} --sandbox danger-full-access'
+    return (
+        build_codex_auth_script()
+        + 'trap \'rm -f "$CODEX_HOME/auth.json"\' EXIT; '
+        + github_variables_source_script()
+        + f'if [ -s {CODEX_SESSION_ID_PATH} ]; then '
+        + f'session_id=$(tr -d "\\r\\n" < {CODEX_SESSION_ID_PATH}); '
+        + 'printf "agentctl: resuming Codex session %s\\n" "$session_id"; '
+        + f'codex resume {codex_options} "$session_id"; '
+        + 'else '
+        + 'printf "agentctl: no persisted Codex session; starting a new session\\n"; '
+        + f'codex {codex_options}; '
+        + 'fi'
     )
 
 
@@ -1294,6 +1622,91 @@ def monitor_json(endpoint: str) -> dict[str, Any]:
     return value
 
 
+def monitor_repository_environment(repo: str) -> str:
+    """Read only the repository-scoped environment selector in the monitor."""
+    endpoint = f"repos/{repo}/actions/variables?per_page=100"
+    expression = (
+        f'[.[].variables[] | select(.name == "{GITHUB_ENVIRONMENT_SELECTOR}") '
+        "| .value] | last // \"\""
+    )
+    result = monitor_gh(["--paginate", "--slurp", endpoint, "--jq", expression])
+    environment = result.stdout.strip()
+    if not environment:
+        raise AgentCtlError(
+            f"repository Actions variable {GITHUB_ENVIRONMENT_SELECTOR} is required"
+        )
+    if "\n" in environment or "\r" in environment:
+        raise AgentCtlError(
+            f"repository Actions variable {GITHUB_ENVIRONMENT_SELECTOR} must be one line"
+        )
+    return environment
+
+
+def preflight_issue_github_variables(
+    config: dict[str, Any], project: dict[str, Any]
+) -> str | None:
+    """Resolve the selector and verify all enabled GitHub variable scopes."""
+    settings = project_github_variable_settings(config, project)
+    if not settings["enabled"]:
+        return None
+    repo = project["repo"]
+    environment = settings["environment"]
+    if settings["source"] == "repository":
+        environment = monitor_repository_environment(repo)
+    assert environment
+    encoded = urllib.parse.quote(environment, safe="")
+    endpoints = [
+        f"repos/{repo}/actions/organization-variables?per_page=100",
+        f"repos/{repo}/actions/variables?per_page=100",
+        f"repos/{repo}/environments/{encoded}/variables?per_page=100",
+    ]
+    for endpoint in endpoints:
+        monitor_gh(["--method", "GET", "--paginate", "--silent", endpoint])
+    return environment
+
+
+def mark_issue_configuration_required(
+    issue: dict[str, Any], error: AgentCtlError
+) -> None:
+    message = str(error)
+    update_issue(
+        issue["issue_key"],
+        status="configuration-required",
+        error=message,
+    )
+    refreshed = load_state()["issues"].get(issue["issue_key"], issue)
+    if refreshed.get("configuration_required_commented_at"):
+        return
+    body = (
+        "agentctl cannot start this issue until GitHub build-variable configuration "
+        f"is fixed: {message}. Define repository Actions variable "
+        f"`{GITHUB_ENVIRONMENT_SELECTOR}` with the GitHub environment name, or "
+        "pre-register this repository with `agentctl project add --no-github-variables`. "
+        "After fixing it, run `agentctl issue retry "
+        f"{issue['repo']}#{issue['number']}`."
+    )
+    try:
+        post_issue_comment(issue, body)
+        update_issue(issue["issue_key"], configuration_required_commented_at=now())
+    except AgentCtlError as comment_error:
+        print(
+            f"Warning: cannot post configuration-required comment on "
+            f"{issue['repo']}#{issue['number']}: {comment_error}",
+            file=sys.stderr,
+        )
+
+
+def issue_project_is_ready(
+    issue: dict[str, Any], config: dict[str, Any], project: dict[str, Any]
+) -> bool:
+    try:
+        preflight_issue_github_variables(config, project)
+    except AgentCtlError as exc:
+        mark_issue_configuration_required(issue, exc)
+        return False
+    return True
+
+
 def search_assigned_issues(
     settings: dict[str, Any], *, dry_run: bool = False
 ) -> list[dict[str, Any]]:
@@ -1454,6 +1867,12 @@ def cmd_task_start(args: argparse.Namespace) -> dict[str, Any]:
         f"AGENTCTL_PR_BODY_B64={pr_body_b64}",
         "--env",
         f"AGENTCTL_CHECK_B64={check_b64}",
+        "--env",
+        f"AGENTCTL_GITHUB_VARIABLES={'1' if project['github_variables'] else '0'}",
+        "--env",
+        f"AGENTCTL_GITHUB_ENVIRONMENT_SOURCE={project['github_environment_source']}",
+        "--env",
+        f"AGENTCTL_GITHUB_ENVIRONMENT={project.get('github_environment') or ''}",
     )
     for provider in project["providers"]:
         create.extend(["--provider", provider])
@@ -1468,6 +1887,12 @@ def cmd_task_start(args: argparse.Namespace) -> dict[str, Any]:
         exec_in(
             sandbox,
             ["gh", "auth", "setup-git"],
+            dry_run=args.dry_run,
+        )
+        exec_in(
+            sandbox,
+            ["/bin/bash", "-lc", build_github_variables_refresh_script()],
+            env=github_variables_exec_environment(project),
             dry_run=args.dry_run,
         )
         exec_in(
@@ -1497,7 +1922,7 @@ def cmd_task_start(args: argparse.Namespace) -> dict[str, Any]:
             update_task(task["id"], phase="setting-up")
             exec_in(
                 sandbox,
-                ["/bin/bash", "-lc", project["setup"]],
+                ["/bin/bash", "-lc", build_variable_scoped_command(project["setup"])],
                 workdir=workdir,
                 dry_run=args.dry_run,
             )
@@ -1734,22 +2159,31 @@ def cmd_task_list(_: argparse.Namespace) -> None:
 
 def cmd_task_open(args: argparse.Namespace) -> None:
     task = require_task(args.task)
+    if task.get("phase") in {"allocating", "cloning", "setting-up", "running"}:
+        raise AgentCtlError(
+            f"Task {task['id']} is still running autonomously "
+            f"(phase: {task['phase']}). Follow it with "
+            f"'agentctl task logs {task['id']} --follow' and open it after it finishes."
+        )
     if task["phase"] == "stopped":
         run(openshell("sandbox", "start", task["sandbox"]))
         update_task(task["id"], phase="ready")
     workdir = f"{REMOTE_ROOT}/{task['project']}"
-    model = project_settings(load_config(), task["project"])["model"]
-    interactive = (
-        build_codex_auth_script()
-        + 'trap \'rm -f "$CODEX_HOME/auth.json"\' EXIT; '
-        + f'codex --model {shlex.quote(model)} --sandbox danger-full-access'
-    )
+    project = project_settings(load_config(), task["project"])
+    interactive = build_interactive_agent_script(project["model"])
+    control_environment = github_variables_exec_environment(project)
     with task_sandbox_access(task):
+        exec_in(
+            task["sandbox"],
+            ["/bin/bash", "-lc", build_github_variables_refresh_script()],
+            env=control_environment,
+        )
         exec_in(
             task["sandbox"],
             ["/bin/bash", "-lc", interactive],
             workdir=workdir,
             tty=True,
+            env=control_environment,
         )
 
 
@@ -2068,30 +2502,39 @@ def ensure_project_for_issue(issue: dict[str, Any]) -> str | None:
     config = load_config()
     existing = find_project_for_repo(config, issue["repo"])
     if existing:
-        return existing
+        if issue_project_is_ready(issue, config, config["projects"][existing]):
+            return existing
+        return None
     metadata = monitor_json(f"repos/{issue['repo']}")
     if metadata.get("archived"):
         update_issue(issue["issue_key"], status="ineligible", error="repository is archived")
+        return None
+    prospective = {
+        "repo": issue["repo"],
+        "base_branch": metadata.get("default_branch") or "main",
+        "setup": None,
+        "check": None,
+        "image": None,
+        "cpu": None,
+        "memory": None,
+        "model": None,
+        "providers": [],
+        "github_variables": None,
+        "github_environment": None,
+        "auto_discovered": True,
+        "github_repo_id": metadata.get("id"),
+    }
+    if not issue_project_is_ready(issue, config, prospective):
         return None
     with file_lock(config_lock_path()):
         config = load_config()
         existing = find_project_for_repo(config, issue["repo"])
         if existing:
-            return existing
+            if issue_project_is_ready(issue, config, config["projects"][existing]):
+                return existing
+            return None
         name = automatic_project_name(config, issue["repo"])
-        config["projects"][name] = {
-            "repo": issue["repo"],
-            "base_branch": metadata.get("default_branch") or "main",
-            "setup": None,
-            "check": None,
-            "image": None,
-            "cpu": None,
-            "memory": None,
-            "model": None,
-            "providers": [],
-            "auto_discovered": True,
-            "github_repo_id": metadata.get("id"),
-        }
+        config["projects"][name] = prospective
         write_json(CONFIG_PATH, config)
     print(f"Auto-registered project '{name}' ({issue['repo']})")
     return name
@@ -2356,6 +2799,20 @@ def parser() -> argparse.ArgumentParser:
     init.add_argument(
         "--provider", action="append", default=[], help="OpenShell provider name; repeatable"
     )
+    init_variables = init.add_mutually_exclusive_group()
+    init_variables.add_argument(
+        "--github-variables",
+        dest="github_variables",
+        action="store_true",
+        help="Import GitHub Actions variables into task environments (default)",
+    )
+    init_variables.add_argument(
+        "--no-github-variables",
+        dest="github_variables",
+        action="store_false",
+        help="Disable GitHub Actions variable import by default",
+    )
+    init.set_defaults(github_variables=True)
     init.add_argument("--issue-org", required=True, help="GitHub organization to monitor")
     init.add_argument(
         "--issue-assignee", required=True, help="GitHub account assigned automated work"
@@ -2380,6 +2837,19 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("--model")
     add.add_argument(
         "--provider", action="append", default=[], help="Additional provider; repeatable"
+    )
+    add_variables = add.add_mutually_exclusive_group()
+    add_variables.add_argument(
+        "--github-environment",
+        help=(
+            "GitHub environment to import after organization and repository variables; "
+            f"otherwise read repository variable {GITHUB_ENVIRONMENT_SELECTOR}"
+        ),
+    )
+    add_variables.add_argument(
+        "--no-github-variables",
+        action="store_true",
+        help="Do not import GitHub Actions variables for this project",
     )
     add.add_argument("--force", action="store_true")
     add.set_defaults(func=cmd_project_add)

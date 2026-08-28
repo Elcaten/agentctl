@@ -5,7 +5,7 @@
 sandbox, one Git branch, provider-scoped credentials, and a repository-specific
 network policy.
 
-Version 0.7 is a single Python file with no third-party Python dependencies. It
+Version 0.9 is a single Python file with no third-party Python dependencies. It
 runs on the trusted host and uses OpenShell for compute, filesystem isolation,
 credential injection, and network enforcement.
 
@@ -80,6 +80,8 @@ The token needs access to every repository agentctl may manage:
 - Contents: Read and write
 - Pull requests: Read and write
 - Issues: Read and write
+- Variables: Read
+- Environments: Read
 
 The built-in GitHub provider supplies credential injection and a read-only
 baseline. agentctl adds only the repository-specific push and pull-request
@@ -145,6 +147,9 @@ agentctl init \
   --issue-assignee YOUR-AGENT
 ```
 
+GitHub Actions configuration-variable import is enabled by default. Pass
+`--no-github-variables` to make it disabled by default for this installation.
+
 Initialization creates:
 
 ```text
@@ -152,11 +157,20 @@ Initialization creates:
 ~/.local/state/agentctl/tasks.json
 ```
 
-Register each managed repository:
+Register each managed repository. Select its GitHub environment explicitly:
 
 ```bash
-agentctl project add example --repo YOUR-ORG/YOUR-REPO --base-branch main
+agentctl project add example \
+  --repo YOUR-ORG/YOUR-REPO \
+  --base-branch main \
+  --github-environment staging
 ```
+
+If `--github-environment` is omitted while variable import is enabled, agentctl
+reads the required repository Actions variable `AGENTCTL_ENVIRONMENT`. This is
+the convention used by automatically discovered repositories. To manage a
+repository without importing variables, pre-register it with
+`--no-github-variables`.
 
 Enable assigned-issue polling using the organization and assignee stored during
 initialization:
@@ -225,6 +239,51 @@ agentctl project add example \
   --check 'pnpm test'
 ```
 
+## GitHub build variables
+
+For each task, agentctl imports GitHub Actions configuration variables in the
+same precedence order as Actions:
+
+1. Organization variables shared with the repository
+2. Repository variables
+3. Variables from the selected GitHub environment
+
+Later scopes override earlier scopes. The selected environment comes from the
+project's host-side `--github-environment` value, or from the repository-level
+Actions variable `AGENTCTL_ENVIRONMENT`. The host-side project setting wins.
+`AGENTCTL_ENVIRONMENT` is control metadata and is not exported to the task.
+
+The variables are fetched by `gh` inside the task sandbox on task startup and
+again before `task open`. Their values are stored only in a mode-`0600` file
+under `/sandbox/.agentctl`, outside the cloned repository. Setup, Codex, the
+project check, and an interactively resumed Codex session receive the imported
+environment. The trusted commit, push, and pull-request wrapper does not.
+
+Variable import is strict. A task does not proceed if any enabled scope cannot
+be read, the selected environment does not exist, a variable name is not a
+valid shell environment name, or a variable collides with agentctl, Codex,
+OpenShell, GitHub, shell-loader, runtime-loader, or Git configuration controls.
+
+These are configuration values, not secrets. GitHub Actions secret values
+cannot be read back through the API. API tokens, credentials, and other actual
+secrets must be supplied with an OpenShell provider so their real values remain
+gateway-side and are released only according to provider policy.
+
+For issue-driven automatic project registration, define a repository Actions
+variable before assigning work:
+
+```text
+AGENTCTL_ENVIRONMENT=staging
+```
+
+If it is missing or inaccessible, agentctl marks the issue
+`configuration-required`, comments once with remediation, and creates no task
+sandbox. Fix the configuration and retry it with:
+
+```bash
+agentctl issue retry YOUR-ORG/YOUR-REPO#123
+```
+
 ## Task commands
 
 Issue polling is the primary workflow. These commands inspect and control it:
@@ -257,9 +316,15 @@ agentctl task cleanup --dry-run
 agentctl task cleanup
 ```
 
-`task open` starts a stopped sandbox when necessary and opens the Codex TUI in
-the task repository. `task stop` retains its workspace. `task delete` requires
-confirmation because it permanently deletes the workspace.
+Autonomous runs persist their Codex session in the task sandbox. After a run
+finishes, `task open` starts a stopped sandbox when necessary and resumes that
+exact conversation in the Codex TUI, including its transcript and repository
+state. A task that is still running must finish before it can be opened; use
+`task logs --follow` in the meantime. Prepared tasks without an autonomous run
+open a new Codex session.
+
+`task stop` retains the workspace and persisted Codex session. `task delete`
+requires confirmation because it permanently deletes both.
 
 ## Automatic cleanup
 
@@ -304,6 +369,36 @@ task policy.
   of scope.
 - Failed clones, setup commands, agent runs, and checks retain their sandbox for
   inspection until cleanup policy removes it.
+
+## Upgrading from an older schema
+
+Version 0.9 intentionally does not migrate earlier configuration or state.
+After installing the new executable, disable polling and reinitialize:
+
+```bash
+systemctl --user disable --now agentctl-issues.timer
+
+agentctl init --force \
+  --image localhost/agentctl-codex:0.1 \
+  --provider github \
+  --provider codex \
+  --model gpt-5.6-sol \
+  --cpu 2 \
+  --memory 4Gi \
+  --issue-org YOUR-ORG \
+  --issue-assignee YOUR-AGENT
+
+agentctl project add example \
+  --repo YOUR-ORG/YOUR-REPO \
+  --base-branch main \
+  --github-environment staging
+
+agentctl issue enable --provider github --interval 60 --max-active 3
+```
+
+`init --force` replaces agentctl's config and task/issue state files. It does
+not delete existing OpenShell sandboxes; inspect or remove obsolete sandboxes
+separately before reusing their generated task names.
 
 ## Development
 

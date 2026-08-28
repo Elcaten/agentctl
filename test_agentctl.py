@@ -87,7 +87,21 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(config["issues"]["org"], "example-org")
         self.assertEqual(config["issues"]["assignee"], "agent-bot")
         self.assertFalse(config["issues"]["enabled"])
+        self.assertTrue(config["defaults"]["github_variables"])
         self.assertEqual(state["version"], agentctl.STATE_SCHEMA_VERSION)
+
+    def test_init_parser_can_disable_github_variables(self):
+        args = agentctl.parser().parse_args(
+            [
+                "init",
+                "--issue-org",
+                "example-org",
+                "--issue-assignee",
+                "agent-bot",
+                "--no-github-variables",
+            ]
+        )
+        self.assertFalse(args.github_variables)
 
     def test_init_parser_requires_issue_identity(self):
         with self.assertRaises(SystemExit):
@@ -173,6 +187,152 @@ class RepositoryTests(unittest.TestCase):
         self.assertIn(agentctl.EMPTY_REPO_PATH, script)
         self.assertIn("git commit --allow-empty", script)
         self.assertIn("git push --set-upstream origin main", script)
+
+
+class GitHubVariableTests(unittest.TestCase):
+    @staticmethod
+    def config(enabled=True):
+        return {"defaults": {"github_variables": enabled}}
+
+    def test_project_environment_inherits_selector_or_explicitly_opts_out(self):
+        inherited = agentctl.project_github_variable_settings(
+            self.config(), {"github_variables": None, "github_environment": None}
+        )
+        self.assertEqual(inherited["source"], "repository")
+        explicit = agentctl.project_github_variable_settings(
+            self.config(False),
+            {"github_variables": True, "github_environment": "production"},
+        )
+        self.assertEqual(explicit["environment"], "production")
+        disabled = agentctl.project_github_variable_settings(
+            self.config(), {"github_variables": False, "github_environment": None}
+        )
+        self.assertFalse(disabled["enabled"])
+
+    def test_generator_applies_precedence_and_writes_shell_safe_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def response(name, variables):
+                path = root / name
+                path.write_text(json.dumps([{"variables": variables}]))
+                return path
+
+            org = response(
+                "org.json",
+                [
+                    {"name": "SHARED", "value": "organization"},
+                    {"name": "ORG_ONLY", "value": "yes"},
+                ],
+            )
+            repo = response(
+                "repo.json",
+                [
+                    {"name": "SHARED", "value": "repository"},
+                    {"name": "AGENTCTL_ENVIRONMENT", "value": "staging"},
+                    {"name": "QUOTED", "value": "first'line\nsecond"},
+                ],
+            )
+            environment = response(
+                "environment.json", [{"name": "SHARED", "value": "environment"}]
+            )
+            output = root / "exports"
+            result_path = root / "selected-environment"
+            env = os.environ.copy()
+            env.update(
+                {
+                    "AGENTCTL_REPO_VARIABLES_JSON": str(repo),
+                    "AGENTCTL_ORG_VARIABLES_JSON": str(org),
+                    "AGENTCTL_ENV_VARIABLES_JSON": str(environment),
+                    "AGENTCTL_ENVIRONMENT_RESULT": str(result_path),
+                    "AGENTCTL_VARIABLES_OUTPUT": str(output),
+                    "AGENTCTL_GITHUB_ENVIRONMENT_SOURCE": "repository",
+                    "AGENTCTL_GITHUB_ENVIRONMENT": "",
+                }
+            )
+            subprocess.run(
+                ["node", "-e", agentctl.build_github_variables_generator()],
+                check=True,
+                env=env,
+            )
+            loaded = subprocess.run(
+                [
+                    "/bin/bash",
+                    "-c",
+                    '. "$VARIABLE_FILE"; printf "%s\\0%s\\0%s\\0%s" '
+                    '"$SHARED" "$ORG_ONLY" "$QUOTED" "${AGENTCTL_ENVIRONMENT-unset}"',
+                ],
+                check=True,
+                capture_output=True,
+                env=os.environ | {"VARIABLE_FILE": str(output)},
+            ).stdout.split(b"\0")
+            selected = result_path.read_text()
+        self.assertEqual(loaded[0], b"environment")
+        self.assertEqual(loaded[1], b"yes")
+        self.assertEqual(loaded[2], b"first'line\nsecond")
+        self.assertEqual(loaded[3], b"unset")
+        self.assertEqual(selected, "staging\n")
+
+    def test_generator_rejects_reserved_environment_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            empty = root / "empty.json"
+            bad = root / "bad.json"
+            empty.write_text(json.dumps([{"variables": []}]))
+            bad.write_text(
+                json.dumps([{"variables": [{"name": "NODE_OPTIONS", "value": "x"}]}])
+            )
+            env = os.environ | {
+                "AGENTCTL_REPO_VARIABLES_JSON": str(bad),
+                "AGENTCTL_ORG_VARIABLES_JSON": str(empty),
+                "AGENTCTL_ENV_VARIABLES_JSON": str(empty),
+                "AGENTCTL_ENVIRONMENT_RESULT": str(root / "selected"),
+                "AGENTCTL_VARIABLES_OUTPUT": str(root / "exports"),
+                "AGENTCTL_GITHUB_ENVIRONMENT_SOURCE": "explicit",
+                "AGENTCTL_GITHUB_ENVIRONMENT": "staging",
+            }
+            result = subprocess.run(
+                ["node", "-e", agentctl.build_github_variables_generator()],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reserved environment name", result.stderr)
+
+    def test_refresh_fetches_all_scopes_with_pagination(self):
+        script = agentctl.build_github_variables_refresh_script()
+        self.assertIn("actions/organization-variables", script)
+        self.assertIn("actions/variables", script)
+        self.assertIn("/environments/$encoded_environment/variables", script)
+        self.assertGreaterEqual(script.count("--paginate --slurp"), 3)
+        self.assertIn(agentctl.GITHUB_VARIABLES_PATH, script)
+
+    def test_issue_preflight_reads_repository_selector_and_checks_every_scope(self):
+        calls = []
+        original = agentctl.monitor_gh
+        try:
+            def monitor(command):
+                calls.append(command)
+                stdout = "staging\n" if "--jq" in command else ""
+                return subprocess.CompletedProcess(command, 0, stdout, "")
+
+            agentctl.monitor_gh = monitor
+            selected = agentctl.preflight_issue_github_variables(
+                self.config(),
+                {
+                    "repo": "owner/repo",
+                    "github_variables": None,
+                    "github_environment": None,
+                },
+            )
+        finally:
+            agentctl.monitor_gh = original
+        self.assertEqual(selected, "staging")
+        joined = "\n".join(" ".join(call) for call in calls)
+        self.assertIn("actions/organization-variables", joined)
+        self.assertIn("actions/variables", joined)
+        self.assertIn("environments/staging/variables", joined)
 
 
 class RepositoryProjectConfigTests(unittest.TestCase):
@@ -308,7 +468,11 @@ class WorkerScriptTests(unittest.TestCase):
         self.assertIn("AGENTCTL_MODEL", script)
         self.assertIn("codex exec", script)
         self.assertIn("--sandbox danger-full-access", script)
-        self.assertIn("--ephemeral", script)
+        self.assertIn("--json", script)
+        self.assertNotIn("--ephemeral", script)
+        self.assertIn(agentctl.CODEX_EVENTS_PATH, script)
+        self.assertIn(agentctl.CODEX_SESSION_ID_PATH, script)
+        self.assertIn("thread.started", script)
         self.assertIn('rm -f "$CODEX_HOME/auth.json"', script)
         self.assertIn("base64 --decode", script)
         self.assertIn("| tee /sandbox/.agentctl/agent.log", script)
@@ -319,8 +483,10 @@ class WorkerScriptTests(unittest.TestCase):
         self.assertIn('gh api --method POST "repos/$AGENTCTL_REPO/pulls"', script)
         self.assertIn("AGENTCTL_PR_BODY_B64", script)
         self.assertIn("AGENTCTL_CHECK_B64", script)
+        self.assertIn(agentctl.GITHUB_VARIABLES_PATH, script)
         self.assertIn("agentctl: verifying task", script)
         self.assertLess(script.index("run_check 2>&1"), script.index("commit_and_push 2>&1"))
+        self.assertLess(script.rindex(agentctl.GITHUB_VARIABLES_PATH), script.index("commit_and_push()"))
         self.assertIn('--raw-field "body=$pr_body"', script)
         self.assertNotIn('body=$AGENTCTL_PR_BODY"', script)
         self.assertIn('> /sandbox/.agentctl/pr-url', script)
@@ -338,6 +504,64 @@ class WorkerScriptTests(unittest.TestCase):
         encoded = base64.b64encode(prompt.encode("utf-8")).decode("ascii")
         self.assertNotIn("\n", encoded)
         self.assertEqual(base64.b64decode(encoded).decode("utf-8"), prompt)
+
+    def test_codex_event_formatter_records_session_and_keeps_output_readable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            events_path = Path(directory) / "events.log"
+            session_path = Path(directory) / "session-id"
+            env = os.environ.copy()
+            env.update(
+                {
+                    "AGENTCTL_CODEX_EVENTS_PATH": str(events_path),
+                    "AGENTCTL_CODEX_SESSION_ID_PATH": str(session_path),
+                }
+            )
+            session_id = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+            events = "\n".join(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": session_id}),
+                    json.dumps(
+                        {
+                            "type": "item.completed",
+                            "item": {"type": "agent_message", "text": "Finished work."},
+                        }
+                    ),
+                ]
+            )
+            result = subprocess.run(
+                ["node", "-e", agentctl.build_codex_event_formatter()],
+                input=events + "\n",
+                text=True,
+                capture_output=True,
+                check=True,
+                env=env,
+            )
+            self.assertEqual(session_path.read_text(), session_id + "\n")
+            self.assertEqual(events_path.read_text(), events + "\n")
+            self.assertIn(f"agentctl: Codex session {session_id}", result.stdout)
+            self.assertIn("Finished work.", result.stdout)
+
+    def test_interactive_script_resumes_exact_persisted_session(self):
+        script = agentctl.build_interactive_agent_script("gpt-5.6-sol")
+        self.assertIn(f"[ -s {agentctl.CODEX_SESSION_ID_PATH} ]", script)
+        self.assertIn("codex resume --model gpt-5.6-sol", script)
+        self.assertIn('"$session_id"', script)
+        self.assertIn("no persisted Codex session", script)
+        self.assertIn("codex --model gpt-5.6-sol", script)
+        self.assertIn('rm -f "$CODEX_HOME/auth.json"', script)
+        self.assertIn(agentctl.GITHUB_VARIABLES_PATH, script)
+
+    def test_task_open_rejects_concurrent_autonomous_session(self):
+        original = agentctl.require_task
+        try:
+            agentctl.require_task = lambda task_id: {
+                "id": task_id,
+                "phase": "running",
+            }
+            with self.assertRaisesRegex(agentctl.AgentCtlError, "still running"):
+                agentctl.cmd_task_open(type("Args", (), {"task": "foo-001"})())
+        finally:
+            agentctl.require_task = original
 
     def test_task_policy_update_is_repository_scoped(self):
         calls = []
@@ -484,7 +708,7 @@ class CleanupTests(unittest.TestCase):
             agentctl.CONFIG_PATH,
             {
                 "version": agentctl.CONFIG_SCHEMA_VERSION,
-                "defaults": {},
+                "defaults": {"github_variables": True},
                 "projects": {},
                 "issues": {
                     "enabled": False,
@@ -708,7 +932,7 @@ class IssueStateTests(unittest.TestCase):
             agentctl.CONFIG_PATH,
             {
                 "version": agentctl.CONFIG_SCHEMA_VERSION,
-                "defaults": {},
+                "defaults": {"github_variables": True},
                 "projects": {},
                 "cleanup": {
                     "enabled": False,
@@ -851,6 +1075,35 @@ class IssueStateTests(unittest.TestCase):
                 setattr(agentctl, name, value)
         self.assertEqual(len(launched), 1)
         self.assertEqual(launched[0], "I_1")
+
+    def test_auto_project_requires_environment_selector_and_comments_once(self):
+        agentctl.sync_discovered_issues([self.issue()])
+        issue = agentctl.load_state()["issues"]["I_1"]
+        comments = []
+        original_json = agentctl.monitor_json
+        original_gh = agentctl.monitor_gh
+        original_comment = agentctl.post_issue_comment
+        try:
+            agentctl.monitor_json = lambda endpoint: {
+                "archived": False,
+                "default_branch": "main",
+                "id": 123,
+            }
+            agentctl.monitor_gh = lambda command: subprocess.CompletedProcess(
+                command, 0, "", ""
+            )
+            agentctl.post_issue_comment = lambda record, body: comments.append(body)
+            self.assertIsNone(agentctl.ensure_project_for_issue(issue))
+            self.assertIsNone(agentctl.ensure_project_for_issue(issue))
+        finally:
+            agentctl.monitor_json = original_json
+            agentctl.monitor_gh = original_gh
+            agentctl.post_issue_comment = original_comment
+        state = agentctl.load_state()
+        self.assertEqual(state["issues"]["I_1"]["status"], "configuration-required")
+        self.assertEqual(agentctl.load_config()["projects"], {})
+        self.assertEqual(len(comments), 1)
+        self.assertIn("AGENTCTL_ENVIRONMENT", comments[0])
 
     def test_issue_launch_builds_closing_pr_and_start_comment(self):
         agentctl.sync_discovered_issues([self.issue()])
