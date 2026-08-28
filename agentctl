@@ -1,0 +1,2466 @@
+#!/usr/bin/env python3
+"""A tiny host-side launcher for Codex tasks in OpenShell sandboxes."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import urllib.parse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+APP_VERSION = "0.7.0"
+CONFIG_SCHEMA_VERSION = 3
+STATE_SCHEMA_VERSION = 3
+CONFIG_PATH = Path(
+    os.environ.get("AGENTCTL_CONFIG", "~/.config/agentctl/config.json")
+).expanduser()
+STATE_PATH = Path(
+    os.environ.get("AGENTCTL_STATE", "~/.local/state/agentctl/tasks.json")
+).expanduser()
+REMOTE_ROOT = "/sandbox/workspaces"
+LOG_PATH = "/sandbox/.agentctl/agent.log"
+READY_PATH = "/sandbox/.agentctl/ready"
+FINISHED_PATH = "/sandbox/.agentctl/finished"
+EXIT_CODE_PATH = "/sandbox/.agentctl/exit-code"
+EMPTY_REPO_PATH = "/sandbox/.agentctl/empty-repository"
+PR_URL_PATH = "/sandbox/.agentctl/pr-url"
+NO_CHANGES_PATH = "/sandbox/.agentctl/no-changes"
+ISSUE_MONITOR_SANDBOX = "agentctl-issues"
+PROJECT_CONFIG_PATH = ".agent/project.yaml"
+PROJECT_CONFIG_MAX_BYTES = 64 * 1024
+SYSTEMD_USER_DIR = Path(
+    os.environ.get("AGENTCTL_SYSTEMD_DIR", "~/.config/systemd/user")
+).expanduser()
+DEFAULT_MODEL = "gpt-5.6-sol"
+ACTIVE_TASK_PHASES = {
+    "allocating",
+    "cloning",
+    "setting-up",
+    "running",
+    "ready",
+}
+SUCCESS_TASK_PHASES = {"succeeded", "no-changes"}
+FAILURE_TASK_PHASES = {"failed", "error"}
+TERMINAL_TASK_PHASES = SUCCESS_TASK_PHASES | FAILURE_TASK_PHASES
+TASK_POLICY_YAML = """\
+version: 1
+filesystem_policy:
+  include_workdir: true
+  read_only: [/usr, /lib, /proc, /dev/urandom, /app, /etc, /var/log]
+  read_write: [/sandbox, /tmp, /dev/null]
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+network_policies:
+  github_pull_request:
+    name: github-pull-request
+    binaries: [{path: /usr/bin/gh}]
+    endpoints:
+      - host: api.github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {method: POST, path: "/repos/{repo}/pulls"}
+  github_push:
+    name: github-push
+    binaries: [{path: /usr/bin/git}]
+    endpoints:
+      - host: github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {method: POST, path: "/{repo}.git/git-receive-pack"}
+  node_packages:
+    name: node-packages
+    binaries:
+      - {path: /usr/bin/node}
+      - {path: /usr/bin/npm}
+      - {path: /usr/bin/npx}
+      - {path: /usr/bin/corepack}
+      - {path: /usr/local/bin/npm}
+      - {path: /usr/local/bin/npx}
+      - {path: /sandbox/**/node_modules/**}
+    endpoints:
+      - host: registry.npmjs.org
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+        allow_encoded_slash: true
+  python_packages:
+    name: python-packages
+    binaries:
+      - {path: /sandbox/.venv/bin/python}
+      - {path: /sandbox/.venv/bin/python3}
+      - {path: /sandbox/.venv/bin/pip}
+      - {path: /app/.venv/bin/python}
+      - {path: /app/.venv/bin/python3}
+      - {path: /app/.venv/bin/pip}
+      - {path: /usr/local/bin/uv}
+      - {path: /sandbox/.uv/python/**}
+    endpoints:
+      - {host: pypi.org, port: 443}
+      - {host: files.pythonhosted.org, port: 443}
+      - {host: objects.githubusercontent.com, port: 443}
+      - {host: downloads.python.org, port: 443}
+"""
+
+ISSUE_MONITOR_POLICY_YAML = """\
+version: 1
+filesystem_policy:
+  include_workdir: false
+  read_only: [/usr, /lib, /proc, /dev/urandom, /app, /etc, /var/log]
+  read_write: [/sandbox, /tmp, /dev/null]
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+network_policies:
+  github_issues:
+    name: github-issues
+    binaries: [{path: /usr/bin/gh}]
+    endpoints:
+      - host: api.github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {method: GET, path: "**"}
+          - allow: {method: HEAD, path: "**"}
+          - allow: {method: OPTIONS, path: "**"}
+          - allow: {method: POST, path: "/repos/**/issues/*/comments"}
+"""
+
+PROJECT_CONFIG_POLICY_YAML = """\
+version: 1
+filesystem_policy:
+  include_workdir: false
+  read_only: [/usr, /lib, /proc, /dev/urandom, /app, /etc, /var/log]
+  read_write: [/sandbox, /tmp, /dev/null]
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+network_policies:
+  github_project_config:
+    name: github-project-config
+    binaries: [{path: /usr/bin/gh}]
+    endpoints:
+      - host: api.github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow: {method: GET, path: "/repos/**/contents/.agent/project.yaml*"}
+"""
+
+
+class AgentCtlError(RuntimeError):
+    pass
+
+
+def state_lock_path() -> Path:
+    return STATE_PATH.with_suffix(STATE_PATH.suffix + ".lock")
+
+
+def poll_lock_path() -> Path:
+    return STATE_PATH.with_suffix(STATE_PATH.suffix + ".poll.lock")
+
+
+def config_lock_path() -> Path:
+    return CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".lock")
+
+
+@contextmanager
+def file_lock(path: Path, *, blocking: bool = True):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as lock_file:
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock_file.fileno(), flags)
+        except BlockingIOError as exc:
+            raise AgentCtlError("Another agentctl issue poll is already running.") from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def read_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
+    if not path.exists():
+        return default
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AgentCtlError(f"Cannot read {path}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise AgentCtlError(f"Expected a JSON object in {path}")
+    return value
+
+
+def write_json(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def load_config() -> dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        raise AgentCtlError(
+            f"Not initialized. Run 'agentctl init' first (expected {CONFIG_PATH})."
+        )
+    config = read_json(CONFIG_PATH, {})
+    if config.get("version") != CONFIG_SCHEMA_VERSION:
+        raise AgentCtlError(
+            f"Unsupported config schema in {CONFIG_PATH}. "
+            "Reinitialize agentctl with 'agentctl init --force'."
+        )
+    for key in ("defaults", "projects", "issues", "cleanup"):
+        if not isinstance(config.get(key), dict):
+            raise AgentCtlError(f"Config setting {key!r} must be an object.")
+    for key in ("org", "assignee"):
+        if not config["issues"].get(key):
+            raise AgentCtlError(f"Config issue setting {key!r} is required.")
+    cleanup_settings(config)
+    return config
+
+
+def load_state() -> dict[str, Any]:
+    if not STATE_PATH.exists():
+        raise AgentCtlError(
+            f"State is missing: {STATE_PATH}. Reinitialize agentctl with "
+            "'agentctl init --force'."
+        )
+    state = read_json(STATE_PATH, {})
+    if state.get("version") != STATE_SCHEMA_VERSION:
+        raise AgentCtlError(
+            f"Unsupported state schema in {STATE_PATH}. "
+            "Reinitialize agentctl with 'agentctl init --force'."
+        )
+    for key in ("counters", "tasks", "issues", "issue_cache"):
+        if not isinstance(state.get(key), dict):
+            raise AgentCtlError(f"State field {key!r} must be an object.")
+    return state
+
+
+def slug(value: str, limit: int = 40) -> str:
+    ascii_value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+    result = re.sub(r"[^a-zA-Z0-9]+", "-", ascii_value).strip("-").lower()
+    result = result[:limit].rstrip("-")
+    return result or "task"
+
+
+def one_line(value: str, limit: int = 100) -> str:
+    result = re.sub(r"\s+", " ", value).strip()
+    return result[:limit].rstrip() or "Automated task"
+
+
+def encode_environment_text(value: str) -> str:
+    """Encode arbitrary text as a single-line value safe for OpenShell --env."""
+    return base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+
+def build_task_policy(repo: str) -> str:
+    """Build repository-scoped GitHub write policy for one task sandbox."""
+    normalized = normalize_repo(repo)
+    return TASK_POLICY_YAML.replace("{repo}", normalized)
+
+
+def project_yaml_scalar(value: str, line_number: int) -> str | None:
+    value = value.strip()
+    if value in {"null", "Null", "NULL", "~"}:
+        return None
+    if not value:
+        raise AgentCtlError(
+            f"{PROJECT_CONFIG_PATH}:{line_number}: expected a scalar value."
+        )
+    if value[0] in {'"', "'"}:
+        try:
+            parsed = ast.literal_eval(value)
+        except (SyntaxError, ValueError) as exc:
+            raise AgentCtlError(
+                f"{PROJECT_CONFIG_PATH}:{line_number}: invalid quoted value."
+            ) from exc
+        if not isinstance(parsed, str):
+            raise AgentCtlError(
+                f"{PROJECT_CONFIG_PATH}:{line_number}: expected a string."
+            )
+        return parsed
+    return value
+
+
+def parse_project_yaml(value: str) -> dict[str, Any]:
+    """Parse agentctl's deliberately small, dependency-free YAML subset."""
+    result: dict[str, Any] = {}
+    resources: dict[str, str] = {}
+    section: str | None = None
+    seen: set[tuple[str | None, str]] = set()
+    for line_number, raw_line in enumerate(value.splitlines(), 1):
+        if "\t" in raw_line:
+            raise AgentCtlError(
+                f"{PROJECT_CONFIG_PATH}:{line_number}: tabs are not allowed."
+            )
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent not in {0, 2}:
+            raise AgentCtlError(
+                f"{PROJECT_CONFIG_PATH}:{line_number}: use zero or two spaces of indentation."
+            )
+        content = raw_line[indent:]
+        key, separator, scalar = content.partition(":")
+        key = key.strip()
+        if not separator or not re.fullmatch(r"[a-z]+", key):
+            raise AgentCtlError(
+                f"{PROJECT_CONFIG_PATH}:{line_number}: expected a simple key-value pair."
+            )
+        if indent == 0:
+            section = None
+            if key == "resources":
+                if scalar.strip():
+                    raise AgentCtlError(
+                        f"{PROJECT_CONFIG_PATH}:{line_number}: resources must be a mapping."
+                    )
+                section = "resources"
+                marker = (None, key)
+                if marker in seen:
+                    raise AgentCtlError(
+                        f"{PROJECT_CONFIG_PATH}:{line_number}: duplicate key {key!r}."
+                    )
+                seen.add(marker)
+                continue
+            if key not in {"setup", "check"}:
+                raise AgentCtlError(
+                    f"{PROJECT_CONFIG_PATH}:{line_number}: unsupported key {key!r}."
+                )
+            marker = (None, key)
+            if marker in seen:
+                raise AgentCtlError(
+                    f"{PROJECT_CONFIG_PATH}:{line_number}: duplicate key {key!r}."
+                )
+            seen.add(marker)
+            result[key] = project_yaml_scalar(scalar, line_number)
+            continue
+        if section != "resources":
+            raise AgentCtlError(
+                f"{PROJECT_CONFIG_PATH}:{line_number}: nested value outside resources."
+            )
+        if key not in {"cpu", "memory"}:
+            raise AgentCtlError(
+                f"{PROJECT_CONFIG_PATH}:{line_number}: unsupported resource {key!r}."
+            )
+        marker = (section, key)
+        if marker in seen:
+            raise AgentCtlError(
+                f"{PROJECT_CONFIG_PATH}:{line_number}: duplicate resource {key!r}."
+            )
+        seen.add(marker)
+        parsed = project_yaml_scalar(scalar, line_number)
+        if parsed is None:
+            raise AgentCtlError(
+                f"{PROJECT_CONFIG_PATH}:{line_number}: resource values cannot be null."
+            )
+        resources[key] = parsed
+    if resources:
+        result["resources"] = resources
+    validate_repository_project_config(result)
+    return result
+
+
+def validate_repository_project_config(config: dict[str, Any]) -> None:
+    resources = config.get("resources", {})
+    cpu = resources.get("cpu")
+    memory = resources.get("memory")
+    cpu_match = (
+        re.fullmatch(r"([0-9]+)m", cpu)
+        if cpu is not None and cpu.endswith("m")
+        else re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)", cpu or "")
+    )
+    if cpu is not None and (
+        not cpu_match or float(cpu_match.group(1)) <= 0
+    ):
+        raise AgentCtlError(
+            f"{PROJECT_CONFIG_PATH}: invalid CPU value {cpu!r}; examples: 500m, 1, 2.5."
+        )
+    memory_match = re.fullmatch(
+        r"([0-9]+(?:\.[0-9]+)?)(?:[KMGTPE]i?|[kmg])?", memory or ""
+    )
+    if memory is not None and (
+        not memory_match or float(memory_match.group(1)) <= 0
+    ):
+        raise AgentCtlError(
+            f"{PROJECT_CONFIG_PATH}: invalid memory value {memory!r}; examples: 512Mi, 4Gi, 8G."
+        )
+
+
+def project_name(value: str) -> str:
+    # OpenShell sandbox names are limited to 19 characters. Task IDs append
+    # "-NNN", so project names must fit in the remaining 15 characters.
+    result = slug(value, 15)
+    if result != value.lower():
+        raise AgentCtlError(
+            "Project names may contain lowercase letters, numbers, and hyphens only."
+        )
+    return result
+
+
+def normalize_repo(value: str) -> str:
+    repo = value.strip()
+    prefixes = (
+        "https://github.com/",
+        "http://github.com/",
+        "git@github.com:",
+        "github.com/",
+    )
+    for prefix in prefixes:
+        if repo.startswith(prefix):
+            repo = repo[len(prefix) :]
+            break
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise AgentCtlError("Repository must be a GitHub OWNER/REPO value or URL.")
+    return repo
+
+
+def build_clone_script(repo: str, base_branch: str, workdir: str) -> str:
+    """Clone a normal repository at its base branch or an empty repository."""
+    url = f"https://github.com/{repo}.git"
+    return (
+        f'git ls-remote --exit-code --heads {shlex.quote(url)} '
+        f'{shlex.quote(f"refs/heads/{base_branch}")} >/dev/null; '
+        'base_status=$?; '
+        'if [ "$base_status" = "0" ]; then '
+        f'git clone --branch {shlex.quote(base_branch)} --single-branch '
+        f'{shlex.quote(url)} {shlex.quote(workdir)}; '
+        'elif [ "$base_status" = "2" ]; then '
+        f'git ls-remote --exit-code --heads {shlex.quote(url)} >/dev/null; '
+        'heads_status=$?; '
+        'if [ "$heads_status" = "2" ]; then '
+        f'touch {EMPTY_REPO_PATH}; '
+        f'git clone {shlex.quote(url)} {shlex.quote(workdir)}; '
+        'elif [ "$heads_status" = "0" ]; then '
+        f'echo {shlex.quote(f"Configured base branch {base_branch!r} does not exist in {repo}.")} >&2; '
+        'exit 1; '
+        'else exit "$heads_status"; fi; '
+        'else exit "$base_status"; '
+        "fi"
+    )
+
+
+def build_empty_repo_bootstrap_script(base_branch: str) -> str:
+    """Create and publish an empty base commit before the first task branch."""
+    base_ref = f"refs/heads/{base_branch}"
+    return (
+        f'if [ -f {EMPTY_REPO_PATH} ]; then '
+        'git_login=$(gh api user --jq .login) || exit $?; '
+        'git_id=$(gh api user --jq .id) || exit $?; '
+        'git config user.name "$git_login" || exit $?; '
+        'git config user.email "${git_id}+${git_login}@users.noreply.github.com" || exit $?; '
+        f'git symbolic-ref HEAD {shlex.quote(base_ref)} || exit $?; '
+        'git commit --allow-empty -m "chore: initialize repository" || exit $?; '
+        f'git push --set-upstream origin {shlex.quote(base_branch)}; '
+        'fi'
+    )
+
+
+def openshell(*parts: str) -> list[str]:
+    return ["openshell", *parts]
+
+
+def run(
+    command: list[str], *, dry_run: bool = False, capture_error: bool = False
+) -> None:
+    print(f"+ {shlex.join(command)}")
+    if dry_run:
+        return
+    try:
+        result = subprocess.run(
+            command,
+            check=False,
+            text=capture_error,
+            capture_output=capture_error,
+        )
+    except FileNotFoundError as exc:
+        raise AgentCtlError(
+            "The 'openshell' command is not available on this host."
+        ) from exc
+    if capture_error:
+        if result.stdout:
+            print(result.stdout, end="")
+        if result.stderr:
+            print(result.stderr, end="", file=sys.stderr)
+    if result.returncode != 0:
+        detail = ""
+        if capture_error:
+            detail = (result.stderr or result.stdout).strip()
+        suffix = f": {detail}" if detail else ""
+        raise AgentCtlError(
+            f"Command failed with exit status {result.returncode}: "
+            f"{shlex.join(command)}{suffix}"
+        )
+
+
+def run_capture(
+    command: list[str],
+    *,
+    check: bool = True,
+    announce: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if announce:
+        print(f"+ {shlex.join(command)}")
+    try:
+        result = subprocess.run(command, text=True, capture_output=True, check=False)
+    except FileNotFoundError as exc:
+        raise AgentCtlError(f"Command is not available: {command[0]}") from exc
+    if check and result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        suffix = f": {detail}" if detail else ""
+        raise AgentCtlError(
+            f"Command failed with exit status {result.returncode}: "
+            f"{shlex.join(command)}{suffix}"
+        )
+    return result
+
+
+def exec_in(
+    sandbox: str,
+    command: list[str],
+    *,
+    workdir: str | None = None,
+    tty: bool = False,
+    env: dict[str, str] | None = None,
+    dry_run: bool = False,
+) -> None:
+    args = openshell("sandbox", "exec", "--name", sandbox)
+    if workdir:
+        args.extend(["--workdir", workdir])
+    args.append("--tty" if tty else "--no-tty")
+    for key, value in (env or {}).items():
+        args.extend(["--env", f"{key}={value}"])
+    args.extend(["--", *command])
+    run(args, dry_run=dry_run)
+
+
+def exec_capture(
+    sandbox: str,
+    command: list[str],
+    *,
+    workdir: str | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    args = openshell("sandbox", "exec", "--name", sandbox)
+    if workdir:
+        args.extend(["--workdir", workdir])
+    args.extend(["--no-tty", "--", *command])
+    return run_capture(args, check=check)
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    if CONFIG_PATH.exists() and not args.force:
+        raise AgentCtlError(f"Config already exists: {CONFIG_PATH} (use --force to replace)")
+    issue_org = args.issue_org.strip()
+    issue_assignee = args.issue_assignee.strip()
+    if not issue_org or not issue_assignee:
+        raise AgentCtlError("Issue organization and assignee must not be blank.")
+    config = {
+        "version": CONFIG_SCHEMA_VERSION,
+        "defaults": {
+            "image": args.image,
+            "cpu": args.cpu,
+            "memory": args.memory,
+            "model": args.model,
+            "providers": args.provider,
+        },
+        "cleanup": {
+            "enabled": False,
+            "success_retention_hours": 24,
+            "failure_retention_hours": 168,
+            "stop_terminal_immediately": True,
+        },
+        "projects": {},
+        "issues": {
+            "enabled": False,
+            "org": issue_org,
+            "assignee": issue_assignee,
+        },
+    }
+    write_json(CONFIG_PATH, config)
+    write_json(
+        STATE_PATH,
+        {
+            "version": STATE_SCHEMA_VERSION,
+            "counters": {},
+            "tasks": {},
+            "issues": {},
+            "issue_cache": {},
+        },
+    )
+    print(f"Created {CONFIG_PATH}")
+    if not args.provider:
+        print(
+            "Warning: no providers configured. Add provider names before unattended tasks."
+        )
+
+
+def cmd_project_add(args: argparse.Namespace) -> None:
+    with file_lock(config_lock_path()):
+        config = load_config()
+        name = project_name(args.name)
+        if name in config["projects"] and not args.force:
+            raise AgentCtlError(f"Project '{name}' already exists (use --force to replace)")
+        config["projects"][name] = {
+            "repo": normalize_repo(args.repo),
+            "base_branch": args.base_branch,
+            "setup": args.setup,
+            "check": args.check,
+            "image": args.image,
+            "cpu": args.cpu,
+            "memory": args.memory,
+            "model": args.model,
+            "providers": args.provider,
+        }
+        write_json(CONFIG_PATH, config)
+    print(f"Registered project '{name}' ({config['projects'][name]['repo']})")
+
+
+def cmd_project_list(_: argparse.Namespace) -> None:
+    projects = load_config()["projects"]
+    if not projects:
+        print("No projects registered.")
+        return
+    print(f"{'PROJECT':<18} {'REPOSITORY':<38} BASE")
+    for name, project in sorted(projects.items()):
+        print(f"{name:<18} {project['repo']:<38} {project['base_branch']}")
+
+
+def project_settings(
+    config: dict[str, Any],
+    name: str,
+    repository_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    name = project_name(name)
+    project = config["projects"].get(name)
+    if not project:
+        raise AgentCtlError(f"Unknown project '{name}'. Run 'agentctl project list'.")
+    defaults = config["defaults"]
+    merged = dict(project)
+    for key in ("image", "cpu", "memory"):
+        merged[key] = project.get(key) or defaults.get(key)
+    merged["model"] = project.get("model") or defaults.get("model") or DEFAULT_MODEL
+    merged["providers"] = list(
+        dict.fromkeys([*defaults.get("providers", []), *project.get("providers", [])])
+    )
+    repository_config = repository_config or {}
+    resources = repository_config.get("resources", {})
+    for key in ("setup", "check"):
+        if project.get(key) is None and key in repository_config:
+            merged[key] = repository_config[key]
+    for key in ("cpu", "memory"):
+        if project.get(key) is None and key in resources:
+            merged[key] = resources[key]
+    return merged
+
+
+def allocate_task(
+    project: str,
+    prompt: str,
+    branch_slug: str | None,
+    *,
+    persist: bool = True,
+    metadata: dict[str, Any] | None = None,
+    issue_key: str | None = None,
+) -> dict[str, Any]:
+    with file_lock(state_lock_path()):
+        state = load_state()
+        number = int(state["counters"].get(project, 0)) + 1
+        task_id = f"{project}-{number:03d}"
+        task = {
+            "id": task_id,
+            "project": project,
+            "sandbox": task_id,
+            "branch": f"agent/{task_id}-{slug(branch_slug or prompt)}",
+            "prompt": prompt,
+            "phase": "allocating",
+            "created_at": now(),
+            "updated_at": now(),
+        }
+        if metadata:
+            task.update(metadata)
+        if persist:
+            state["counters"][project] = number
+            state["tasks"][task_id] = task
+            if issue_key and issue_key in state["issues"]:
+                issue = state["issues"][issue_key]
+                issue["attempts"].append(task_id)
+                issue["task_id"] = task_id
+                issue["status"] = "starting"
+                issue["updated_at"] = now()
+            write_json(STATE_PATH, state)
+    return task
+
+
+def update_task(task_id: str, **updates: Any) -> None:
+    with file_lock(state_lock_path()):
+        state = load_state()
+        if task_id not in state["tasks"]:
+            return
+        state["tasks"][task_id].update(updates)
+        state["tasks"][task_id]["updated_at"] = now()
+        write_json(STATE_PATH, state)
+
+
+def update_issue(issue_key: str, **updates: Any) -> None:
+    with file_lock(state_lock_path()):
+        state = load_state()
+        if issue_key not in state["issues"]:
+            return
+        state["issues"][issue_key].update(updates)
+        state["issues"][issue_key]["updated_at"] = now()
+        write_json(STATE_PATH, state)
+
+
+def build_agent_prompt(task: dict[str, Any], project: dict[str, Any]) -> str:
+    lines = [
+        f"Work on task {task['id']} in the current repository.",
+        f"You are already on branch {task['branch']}.",
+        "",
+        "Task:",
+        task["prompt"],
+        "",
+        "Inspect the repository instructions before changing files.",
+        "Implement the task and run the relevant tests.",
+        "Do not commit, merge, push, or open a pull request; agentctl will publish this task after a successful run.",
+    ]
+    if project.get("check"):
+        lines.append(f"Before finishing, run this verification command: {project['check']}")
+    lines.append("Leave a concise summary and any remaining concerns in your final response.")
+    return "\n".join(lines)
+
+
+def build_worker_script() -> str:
+    """Build the retained sandbox supervisor process."""
+    return "mkdir -p /sandbox/.agentctl; exec sleep infinity"
+
+
+def build_codex_auth_script() -> str:
+    """Materialize Codex OAuth state from OpenShell credential placeholders."""
+    return (
+        'for key in CODEX_AUTH_ACCESS_TOKEN CODEX_AUTH_REFRESH_TOKEN '
+        'CODEX_AUTH_ACCOUNT_ID; do '
+        'if [ -z "${!key:-}" ]; then echo "Missing Codex provider credential: $key" >&2; '
+        'exit 1; fi; done; '
+        'export CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"; '
+        'mkdir -p "$CODEX_HOME"; '
+        'AUTH_PATH="$CODEX_HOME/auth.json" node -e '
+        "'const fs=require(\"fs\");const p=process.env.AUTH_PATH;"
+        "const b64=o=>Buffer.from(JSON.stringify(o)).toString(\"base64url\");"
+        "const now=Math.floor(Date.now()/1000);"
+        "const id=[b64({alg:\"none\",typ:\"JWT\"}),"
+        "b64({iss:\"https://auth.openai.com\",aud:\"codex\","
+        "sub:\"openshell-agentctl\",email:\"agentctl@openshell.local\","
+        "iat:now,exp:now+3600}),\"placeholder\"].join(\".\");"
+        "const auth={auth_mode:\"chatgpt\",OPENAI_API_KEY:null,tokens:{"
+        "id_token:id,access_token:process.env.CODEX_AUTH_ACCESS_TOKEN,"
+        "refresh_token:process.env.CODEX_AUTH_REFRESH_TOKEN,"
+        "account_id:process.env.CODEX_AUTH_ACCOUNT_ID},"
+        "last_refresh:new Date().toISOString()};"
+        "fs.writeFileSync(p,JSON.stringify(auth,null,2)+\"\\n\",{mode:0o600})'; "
+        'chmod 600 "$CODEX_HOME/auth.json"; '
+    )
+
+
+def build_agent_script() -> str:
+    """Build the post-policy Codex process launched inside the sandbox."""
+    return (
+        f': > {LOG_PATH}; cd "$AGENTCTL_WORKDIR"; '
+        + build_codex_auth_script()
+        + 'trap \'rm -f "$CODEX_HOME/auth.json"\' EXIT; '
+        'agent_prompt=$(printf %s "$AGENTCTL_PROMPT_B64" | base64 --decode); '
+        'set -o pipefail; '
+        'codex exec --model "$AGENTCTL_MODEL" --sandbox danger-full-access '
+        f'--ephemeral --color never "$agent_prompt" 2>&1 | tee {LOG_PATH}; '
+        'status=${PIPESTATUS[0]}; '
+        'run_check() { '
+        'if [ -z "${AGENTCTL_CHECK_B64:-}" ]; then return 0; fi; '
+        'check_command=$(printf %s "$AGENTCTL_CHECK_B64" | base64 --decode) || return $?; '
+        'echo "agentctl: running project check: $check_command"; '
+        '/bin/bash -lc "$check_command"; '
+        '}; '
+        'commit_and_push() { '
+        'current_branch=$(git branch --show-current) || return $?; '
+        'if [ "$current_branch" != "$AGENTCTL_BRANCH" ]; then '
+        'echo "Refusing to publish unexpected branch: $current_branch"; return 1; fi; '
+        'git add -A || return $?; '
+        'if git diff --cached --quiet; then '
+        f'touch {NO_CHANGES_PATH}; '
+        'echo "No changes to commit or push."; return 0; fi; '
+        'git_login=$(gh api user --jq .login) || return $?; '
+        'git_id=$(gh api user --jq .id) || return $?; '
+        'git config user.name "$git_login" || return $?; '
+        'git config user.email "${git_id}+${git_login}@users.noreply.github.com" || return $?; '
+        'git commit -m "$AGENTCTL_COMMIT_MESSAGE" || return $?; '
+        'if [ "${AGENTCTL_PUSH:-1}" = "1" ]; then '
+        'git push --set-upstream origin "$AGENTCTL_BRANCH" || return $?; '
+        'if [ "${AGENTCTL_CREATE_PR:-1}" = "1" ]; then '
+        'pr_body=$(printf %s "$AGENTCTL_PR_BODY_B64" | base64 --decode) || return $?; '
+        'pr_url=$(gh api --method POST "repos/$AGENTCTL_REPO/pulls" '
+        '--raw-field "base=$AGENTCTL_BASE_BRANCH" '
+        '--raw-field "head=$AGENTCTL_BRANCH" '
+        '--raw-field "title=$AGENTCTL_PR_TITLE" '
+        '--raw-field "body=$pr_body" --jq .html_url) || return $?; '
+        f'printf "%s\\n" "$pr_url" > {PR_URL_PATH}; '
+        'echo "Pull request: $pr_url"; '
+        'else echo "Pull request creation disabled by --no-pr."; fi; '
+        'else echo "Committed locally; push disabled by --no-push."; fi; '
+        '}; '
+        f'if [ "$status" -eq 0 ]; then printf "\\nagentctl: verifying task\\n" | tee -a {LOG_PATH}; '
+        f'run_check 2>&1 | tee -a {LOG_PATH}; status=${{PIPESTATUS[0]}}; fi; '
+        f'if [ "$status" -eq 0 ]; then printf "\\nagentctl: finalizing task branch\\n" | tee -a {LOG_PATH}; '
+        f'commit_and_push 2>&1 | tee -a {LOG_PATH}; status=${{PIPESTATUS[0]}}; fi; '
+        f'echo "$status" > {EXIT_CODE_PATH}; '
+        f'touch {FINISHED_PATH}'
+    )
+
+
+def configure_task_policy(sandbox: str, repo: str, *, dry_run: bool = False) -> None:
+    policy_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".yaml", delete=False
+        ) as policy_file:
+            policy_file.write(build_task_policy(repo))
+            policy_path = Path(policy_file.name)
+        run(
+            openshell(
+                "policy",
+                "set",
+                sandbox,
+                "--policy",
+                str(policy_path),
+                "--wait",
+            ),
+            dry_run=dry_run,
+        )
+    finally:
+        if policy_path is not None:
+            policy_path.unlink(missing_ok=True)
+
+
+def parse_included_response(
+    output: str,
+) -> tuple[int, dict[str, str], dict[str, Any] | None]:
+    normalized = output.replace("\r\n", "\n")
+    header_text, separator, body_text = normalized.partition("\n\n")
+    if not separator:
+        raise AgentCtlError("GitHub API response did not include HTTP headers.")
+    header_lines = header_text.splitlines()
+    match = re.match(r"HTTP/\S+\s+(\d+)", header_lines[0])
+    if not match:
+        raise AgentCtlError("GitHub API response had an invalid status line.")
+    headers: dict[str, str] = {}
+    for line in header_lines[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip().lower()] = value.strip()
+    body = json.loads(body_text) if body_text.strip() else None
+    return int(match.group(1)), headers, body
+
+
+def repository_from_api_url(value: str) -> str:
+    match = re.search(r"/repos/([^/]+/[^/]+)$", value)
+    if not match:
+        raise AgentCtlError(f"Cannot identify repository from {value!r}")
+    return normalize_repo(match.group(1))
+
+
+def find_project_for_repo(config: dict[str, Any], repo: str) -> str | None:
+    wanted = repo.casefold()
+    for name, project in config["projects"].items():
+        if str(project.get("repo", "")).casefold() == wanted:
+            return name
+    return None
+
+
+def automatic_project_name(config: dict[str, Any], repo: str) -> str:
+    repository_name = repo.split("/", 1)[1]
+    candidate = slug(repository_name, 15)
+    existing = config["projects"].get(candidate)
+    if not existing or str(existing.get("repo", "")).casefold() == repo.casefold():
+        return candidate
+    digest = hashlib.sha256(repo.casefold().encode("utf-8")).hexdigest()
+    for length in range(4, 9):
+        candidate = f"{slug(repository_name, 14 - length)}-{digest[:length]}"
+        existing = config["projects"].get(candidate)
+        if not existing or str(existing.get("repo", "")).casefold() == repo.casefold():
+            return candidate
+    raise AgentCtlError(f"Cannot derive a unique project name for {repo}")
+
+
+def build_issue_prompt(issue: dict[str, Any]) -> str:
+    labels = ", ".join(
+        label.get("name", "") for label in issue.get("labels", []) if label.get("name")
+    ) or "(none)"
+    body = issue.get("body") or "(no issue body)"
+    return "\n".join(
+        [
+            f"Implement GitHub issue {issue['repo']}#{issue['number']}.",
+            f"Issue URL: {issue['html_url']}",
+            f"Title: {issue['title']}",
+            f"Labels: {labels}",
+            "",
+            "Issue body:",
+            body,
+        ]
+    )
+
+
+def issue_reference(value: str) -> tuple[str, int]:
+    match = re.fullmatch(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)", value)
+    if not match:
+        raise AgentCtlError("Issue must be written as OWNER/REPO#NUMBER.")
+    return normalize_repo(match.group(1)), int(match.group(2))
+
+
+def issue_settings(config: dict[str, Any]) -> dict[str, Any]:
+    settings = config["issues"]
+    if not settings.get("enabled"):
+        raise AgentCtlError("Issue automation is disabled. Run 'agentctl issue enable'.")
+    for key in ("org", "assignee", "provider"):
+        if not settings.get(key):
+            raise AgentCtlError(f"Issue automation setting {key!r} is missing.")
+    return settings
+
+
+def list_sandboxes() -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for offset in range(0, 1000, 100):
+        result = run_capture(
+            openshell(
+                "sandbox",
+                "list",
+                "--output",
+                "json",
+                "--limit",
+                "100",
+                "--offset",
+                str(offset),
+            )
+        )
+        try:
+            value = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise AgentCtlError("OpenShell returned invalid sandbox JSON.") from exc
+        if not isinstance(value, list):
+            raise AgentCtlError("OpenShell sandbox list was not a JSON array.")
+        records.extend(value)
+        if len(value) < 100:
+            return records
+    raise AgentCtlError("More than 1000 OpenShell sandboxes exist; narrow the workspace.")
+
+
+def list_providers() -> list[dict[str, Any]]:
+    result = run_capture(openshell("provider", "list", "--output", "json"))
+    try:
+        value = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AgentCtlError("OpenShell returned invalid provider JSON.") from exc
+    if not isinstance(value, list):
+        raise AgentCtlError("OpenShell provider list was not a JSON array.")
+    return value
+
+
+def require_providers_v2() -> None:
+    result = run_capture(openshell("settings", "get", "--global", "--json"))
+    try:
+        value = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AgentCtlError("OpenShell returned invalid global settings JSON.") from exc
+    enabled = value.get("settings", {}).get("providers_v2_enabled")
+    if enabled is not True and str(enabled).lower() != "true":
+        raise AgentCtlError(
+            "OpenShell Providers v2 is required. Enable it with: "
+            "openshell settings set --global --key providers_v2_enabled "
+            "--value true --yes"
+        )
+
+
+def configured_provider_records(names: list[str]) -> list[dict[str, Any]]:
+    configured = set(names)
+    records = [record for record in list_providers() if record.get("name") in configured]
+    missing = configured - {str(record.get("name")) for record in records}
+    if missing:
+        raise AgentCtlError(
+            "Unknown OpenShell provider(s): " + ", ".join(sorted(missing))
+        )
+    return records
+
+
+def validate_task_providers(names: list[str]) -> None:
+    records = configured_provider_records(names)
+    codex = [record for record in records if record.get("type") == "codex"]
+    github = [record for record in records if record.get("type") == "github"]
+    if len(codex) != 1:
+        raise AgentCtlError("Tasks require exactly one OpenShell provider of type 'codex'.")
+    if len(github) != 1:
+        raise AgentCtlError("Tasks require exactly one OpenShell provider of type 'github'.")
+    codex_keys = set(codex[0].get("credential_keys", []))
+    required = {
+        "CODEX_AUTH_ACCESS_TOKEN",
+        "CODEX_AUTH_REFRESH_TOKEN",
+        "CODEX_AUTH_ACCOUNT_ID",
+    }
+    if not required.issubset(codex_keys):
+        missing = ", ".join(sorted(required - codex_keys))
+        raise AgentCtlError(f"Codex provider is missing credential key(s): {missing}")
+    if "GITHUB_TOKEN" not in github[0].get("credential_keys", []):
+        raise AgentCtlError("GitHub provider is missing GITHUB_TOKEN.")
+
+
+def validate_github_provider(name: str) -> None:
+    records = configured_provider_records([name])
+    record = records[0]
+    if record.get("type") != "github" or "GITHUB_TOKEN" not in record.get(
+        "credential_keys", []
+    ):
+        raise AgentCtlError(
+            f"OpenShell provider {name!r} must be type 'github' with GITHUB_TOKEN."
+        )
+
+
+def github_provider_for_project(project: dict[str, Any]) -> str:
+    configured = set(project.get("providers", []))
+    matches = [
+        record["name"]
+        for record in list_providers()
+        if record.get("name") in configured
+        and record.get("type") == "github"
+        and "GITHUB_TOKEN" in record.get("credential_keys", [])
+    ]
+    if not matches:
+        raise AgentCtlError(
+            f"Cannot read {PROJECT_CONFIG_PATH}: this project has no attached "
+            "OpenShell provider of type 'github' containing GITHUB_TOKEN."
+        )
+    if len(matches) != 1:
+        raise AgentCtlError(
+            f"Cannot read {PROJECT_CONFIG_PATH}: this project must attach exactly one "
+            "OpenShell provider of type 'github'."
+        )
+    return matches[0]
+
+
+def project_config_reader_name(provider: str) -> str:
+    digest = hashlib.sha256(provider.encode("utf-8")).hexdigest()[:6]
+    return f"agentctl-cfg-{digest}"
+
+
+def ensure_project_config_reader(
+    config: dict[str, Any], project: dict[str, Any], *, create: bool = True
+) -> str | None:
+    records = {record["name"]: record for record in list_sandboxes()}
+    issue_provider = config.get("issues", {}).get("provider")
+    issue_monitor = records.get(ISSUE_MONITOR_SANDBOX)
+    if (
+        issue_monitor
+        and issue_provider in project.get("providers", [])
+        and issue_monitor.get("labels", {}).get("role") == "issue-monitor"
+    ):
+        if str(issue_monitor.get("phase", "")).lower() == "stopped":
+            if not create:
+                return None
+            run(openshell("sandbox", "start", ISSUE_MONITOR_SANDBOX))
+        return ISSUE_MONITOR_SANDBOX
+    if not create:
+        return None
+    provider = github_provider_for_project(project)
+    name = project_config_reader_name(provider)
+    record = records.get(name)
+    if record is not None:
+        labels = record.get("labels", {})
+        if labels.get("role") != "project-config" or labels.get("provider") != provider:
+            raise AgentCtlError(
+                f"Sandbox {name!r} exists but is not the expected project-config reader."
+            )
+        if str(record.get("phase", "")).lower() == "stopped":
+            run(openshell("sandbox", "start", name))
+        return name
+    policy_path = write_temporary_policy(PROJECT_CONFIG_POLICY_YAML)
+    try:
+        run(
+            openshell(
+                "sandbox",
+                "create",
+                "--name",
+                name,
+                "--from",
+                "base",
+                "--cpu",
+                "250m",
+                "--memory",
+                "256Mi",
+                "--label",
+                "managed-by=agentctl",
+                "--label",
+                "role=project-config",
+                "--label",
+                f"provider={provider}",
+                "--provider",
+                provider,
+                "--policy",
+                str(policy_path),
+                "--detach",
+                "--no-tty",
+                "--",
+                "sleep",
+                "infinity",
+            )
+        )
+    finally:
+        policy_path.unlink(missing_ok=True)
+    return name
+
+
+def load_repository_project_config(
+    config: dict[str, Any], project: dict[str, Any], *, dry_run: bool = False
+) -> dict[str, Any]:
+    reader = ensure_project_config_reader(config, project, create=not dry_run)
+    if reader is None:
+        print(
+            f"Warning: cannot inspect {PROJECT_CONFIG_PATH} during dry-run because "
+            "no project-config reader is running."
+        )
+        return {}
+    ref = urllib.parse.quote(str(project["base_branch"]), safe="")
+    endpoint = f"repos/{project['repo']}/contents/{PROJECT_CONFIG_PATH}?ref={ref}"
+    result = exec_capture(
+        reader,
+        ["gh", "api", "--include", "--method", "GET", endpoint],
+        check=False,
+    )
+    try:
+        status, _, response = parse_included_response(result.stdout)
+    except (AgentCtlError, json.JSONDecodeError) as exc:
+        detail = (result.stderr or result.stdout).strip()
+        raise AgentCtlError(
+            f"Cannot read {PROJECT_CONFIG_PATH} from {project['repo']}: {detail or exc}"
+        ) from exc
+    if status == 404:
+        return {}
+    if status != 200 or not isinstance(response, dict):
+        raise AgentCtlError(
+            f"GitHub returned HTTP {status} for {project['repo']}/{PROJECT_CONFIG_PATH}."
+        )
+    if response.get("type") != "file" or response.get("encoding") != "base64":
+        raise AgentCtlError(
+            f"{project['repo']}/{PROJECT_CONFIG_PATH} is not a base64-encoded file."
+        )
+    if int(response.get("size", 0)) > PROJECT_CONFIG_MAX_BYTES:
+        raise AgentCtlError(
+            f"{project['repo']}/{PROJECT_CONFIG_PATH} exceeds {PROJECT_CONFIG_MAX_BYTES} bytes."
+        )
+    try:
+        decoded = base64.b64decode(response.get("content", ""), validate=False)
+        text = decoded.decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise AgentCtlError(
+            f"{project['repo']}/{PROJECT_CONFIG_PATH} is not valid UTF-8 base64 content."
+        ) from exc
+    if len(decoded) > PROJECT_CONFIG_MAX_BYTES:
+        raise AgentCtlError(
+            f"{project['repo']}/{PROJECT_CONFIG_PATH} exceeds {PROJECT_CONFIG_MAX_BYTES} bytes."
+        )
+    return parse_project_yaml(text)
+
+
+def write_temporary_policy(value: str) -> Path:
+    policy_file = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".yaml", delete=False
+    )
+    try:
+        policy_file.write(value)
+        return Path(policy_file.name)
+    finally:
+        policy_file.close()
+
+
+def ensure_issue_monitor(config: dict[str, Any], *, update_policy: bool = False) -> None:
+    require_providers_v2()
+    settings = issue_settings(config)
+    validate_github_provider(settings["provider"])
+    records = {record["name"]: record for record in list_sandboxes()}
+    record = records.get(ISSUE_MONITOR_SANDBOX)
+    policy_path: Path | None = None
+    try:
+        policy_path = write_temporary_policy(ISSUE_MONITOR_POLICY_YAML)
+        if record is None:
+            run(
+                openshell(
+                    "sandbox",
+                    "create",
+                    "--name",
+                    ISSUE_MONITOR_SANDBOX,
+                    "--from",
+                    "base",
+                    "--cpu",
+                    "500m",
+                    "--memory",
+                    "512Mi",
+                    "--label",
+                    "managed-by=agentctl",
+                    "--label",
+                    "role=issue-monitor",
+                    "--label",
+                    f"provider={settings['provider']}",
+                    "--provider",
+                    settings["provider"],
+                    "--policy",
+                    str(policy_path),
+                    "--detach",
+                    "--no-tty",
+                    "--",
+                    "sleep",
+                    "infinity",
+                )
+            )
+        else:
+            labels = record.get("labels", {})
+            if (
+                labels.get("role") != "issue-monitor"
+                or labels.get("provider") != settings["provider"]
+            ):
+                raise AgentCtlError(
+                    f"Sandbox {ISSUE_MONITOR_SANDBOX!r} exists with an unexpected "
+                    "role or provider; recreate it before continuing."
+                )
+            if str(record.get("phase", "")).lower() == "stopped":
+                run(openshell("sandbox", "start", ISSUE_MONITOR_SANDBOX))
+            if update_policy:
+                run(
+                    openshell(
+                        "policy",
+                        "set",
+                        ISSUE_MONITOR_SANDBOX,
+                        "--policy",
+                        str(policy_path),
+                        "--wait",
+                    )
+                )
+    finally:
+        if policy_path:
+            policy_path.unlink(missing_ok=True)
+
+
+def monitor_gh(command: list[str]) -> subprocess.CompletedProcess[str]:
+    return exec_capture(ISSUE_MONITOR_SANDBOX, ["gh", "api", *command])
+
+
+def monitor_json(endpoint: str) -> dict[str, Any]:
+    result = monitor_gh([endpoint])
+    try:
+        value = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AgentCtlError(f"GitHub returned invalid JSON for {endpoint}.") from exc
+    if not isinstance(value, dict):
+        raise AgentCtlError(f"GitHub response for {endpoint} was not an object.")
+    return value
+
+
+def search_assigned_issues(
+    settings: dict[str, Any], *, dry_run: bool = False
+) -> list[dict[str, Any]]:
+    query = (
+        f"org:{settings['org']} is:issue is:open assignee:{settings['assignee']}"
+    )
+    state = load_state()
+    cached_pages = state.get("issue_cache", {})
+    updated_cache = dict(cached_pages)
+    issues: list[dict[str, Any]] = []
+    total_count = 0
+    for page in range(1, 11):
+        cache_key = f"assigned-search:{page}"
+        cached = cached_pages.get(cache_key, {})
+        command = [
+            "--include",
+            "--method",
+            "GET",
+            "search/issues",
+            "--raw-field",
+            f"q={query}",
+            "--raw-field",
+            "sort=created",
+            "--raw-field",
+            "order=asc",
+            "--raw-field",
+            "per_page=100",
+            "--raw-field",
+            f"page={page}",
+        ]
+        if cached.get("etag"):
+            command.extend(["--header", f"If-None-Match: {cached['etag']}"])
+        result = monitor_gh(command)
+        status, headers, body = parse_included_response(result.stdout)
+        if status == 304:
+            body = cached.get("body")
+        if status not in {200, 304} or not isinstance(body, dict):
+            raise AgentCtlError(f"GitHub issue search returned HTTP {status}.")
+        if body.get("incomplete_results"):
+            raise AgentCtlError("GitHub issue search returned incomplete results.")
+        updated_cache[cache_key] = {
+            "etag": headers.get("etag") or cached.get("etag"),
+            "body": body,
+            "updated_at": now(),
+        }
+        items = body.get("items", [])
+        if not isinstance(items, list):
+            raise AgentCtlError("GitHub issue search items were not an array.")
+        total_count = int(body.get("total_count", len(items)))
+        for item in items:
+            if not isinstance(item, dict) or "pull_request" in item:
+                continue
+            normalized = dict(item)
+            normalized["repo"] = repository_from_api_url(item["repository_url"])
+            normalized["issue_key"] = item.get("node_id") or (
+                f"{normalized['repo'].casefold()}#{item['number']}"
+            )
+            issues.append(normalized)
+        if len(items) < 100 or len(issues) >= total_count:
+            break
+    if total_count > 1000:
+        raise AgentCtlError("More than 1000 assigned issues matched the GitHub search.")
+    if not dry_run:
+        with file_lock(state_lock_path()):
+            latest = load_state()
+            latest["issue_cache"] = updated_cache
+            write_json(STATE_PATH, latest)
+    return issues
+
+
+def post_issue_comment(issue: dict[str, Any], body: str) -> None:
+    monitor_gh(
+        [
+            "--method",
+            "POST",
+            f"repos/{issue['repo']}/issues/{issue['number']}/comments",
+            "--raw-field",
+            f"body={body}",
+            "--silent",
+        ]
+    )
+
+
+def cmd_task_start(args: argparse.Namespace) -> dict[str, Any]:
+    config = load_config()
+    name = project_name(args.project)
+    project = project_settings(config, name)
+    require_providers_v2()
+    validate_task_providers(project["providers"])
+    repository_config = load_repository_project_config(
+        config, project, dry_run=args.dry_run
+    )
+    project = project_settings(config, name, repository_config)
+    task = getattr(args, "allocated_task", None) or allocate_task(
+        name,
+        args.prompt,
+        args.branch_slug,
+        persist=not args.dry_run,
+        metadata=getattr(args, "task_metadata", None),
+        issue_key=getattr(args, "issue_key", None),
+    )
+    sandbox = task["sandbox"]
+    workdir = f"{REMOTE_ROOT}/{name}"
+    agent_prompt = build_agent_prompt(task, project)
+    agent_prompt_b64 = encode_environment_text(agent_prompt)
+    worker_script = build_worker_script()
+    agent_script = build_agent_script()
+    commit_message = f"agentctl: {task['id']} {slug(args.prompt)}"
+    pr_title = getattr(args, "pr_title", None) or (
+        f"{task['id']}: {one_line(args.prompt)}"
+    )
+    pr_body = getattr(args, "pr_body", None) or (
+        f"Automated by agentctl for task {task['id']}."
+    )
+    pr_body_b64 = encode_environment_text(pr_body)
+    check_b64 = encode_environment_text(project.get("check") or "")
+
+    create = openshell(
+        "sandbox",
+        "create",
+        "--name",
+        sandbox,
+        "--from",
+        project["image"],
+        "--cpu",
+        str(project["cpu"]),
+        "--memory",
+        str(project["memory"]),
+        "--label",
+        "managed-by=agentctl",
+        "--label",
+        f"project={name}",
+        "--label",
+        f"task={task['id']}",
+        "--env",
+        f"AGENTCTL_AUTORUN={'0' if args.prepare_only else '1'}",
+        "--env",
+        f"AGENTCTL_WORKDIR={workdir}",
+        "--env",
+        f"AGENTCTL_MODEL={project['model']}",
+        "--env",
+        f"AGENTCTL_PROMPT_B64={agent_prompt_b64}",
+        "--env",
+        f"AGENTCTL_BRANCH={task['branch']}",
+        "--env",
+        f"AGENTCTL_BASE_BRANCH={project['base_branch']}",
+        "--env",
+        f"AGENTCTL_REPO={project['repo']}",
+        "--env",
+        f"AGENTCTL_COMMIT_MESSAGE={commit_message}",
+        "--env",
+        f"AGENTCTL_PUSH={'0' if args.no_push else '1'}",
+        "--env",
+        f"AGENTCTL_CREATE_PR={'0' if args.no_pr or args.no_push else '1'}",
+        "--env",
+        f"AGENTCTL_PR_TITLE={pr_title}",
+        "--env",
+        f"AGENTCTL_PR_BODY_B64={pr_body_b64}",
+        "--env",
+        f"AGENTCTL_CHECK_B64={check_b64}",
+    )
+    for provider in project["providers"]:
+        create.extend(["--provider", provider])
+    create.extend(
+        ["--detach", "--no-tty", "--", "/bin/bash", "-lc", worker_script]
+    )
+
+    try:
+        run(create, dry_run=args.dry_run, capture_error=True)
+        configure_task_policy(sandbox, project["repo"], dry_run=args.dry_run)
+        update_task(task["id"], phase="cloning")
+        exec_in(
+            sandbox,
+            ["gh", "auth", "setup-git"],
+            dry_run=args.dry_run,
+        )
+        exec_in(
+            sandbox,
+            [
+                "/bin/bash",
+                "-lc",
+                build_clone_script(
+                    project["repo"], project["base_branch"], workdir
+                ),
+            ],
+            dry_run=args.dry_run,
+        )
+        exec_in(
+            sandbox,
+            ["/bin/bash", "-lc", build_empty_repo_bootstrap_script(project["base_branch"])],
+            workdir=workdir,
+            dry_run=args.dry_run,
+        )
+        exec_in(
+            sandbox,
+            ["git", "switch", "-c", task["branch"]],
+            workdir=workdir,
+            dry_run=args.dry_run,
+        )
+        if project.get("setup"):
+            update_task(task["id"], phase="setting-up")
+            exec_in(
+                sandbox,
+                ["/bin/bash", "-lc", project["setup"]],
+                workdir=workdir,
+                dry_run=args.dry_run,
+            )
+        if not args.prepare_only:
+            update_task(task["id"], phase="running")
+            exec_in(
+                sandbox,
+                ["touch", READY_PATH],
+                dry_run=args.dry_run,
+            )
+            detached_launcher = (
+                f"setsid /bin/bash -lc {shlex.quote(agent_script)} "
+                "</dev/null > /sandbox/.agentctl/launcher.log 2>&1 &"
+            )
+            exec_in(
+                sandbox,
+                ["/bin/bash", "-lc", detached_launcher],
+                dry_run=args.dry_run,
+            )
+        else:
+            update_task(task["id"], phase="ready")
+    except AgentCtlError:
+        update_task(task["id"], phase="error", finished_at=now())
+        raise
+
+    print()
+    print(f"Task:    {task['id']}")
+    print(f"Sandbox: {sandbox}")
+    print(f"Branch:  {task['branch']}")
+    print(f"Logs:    agentctl task logs {task['id']}")
+    print(f"Open:    agentctl task open {task['id']}")
+    return task
+
+
+def require_task(task_id: str) -> dict[str, Any]:
+    task = load_state()["tasks"].get(task_id)
+    if not task:
+        raise AgentCtlError(f"Unknown task '{task_id}'. Run 'agentctl task list'.")
+    return task
+
+
+def cleanup_settings(config: dict[str, Any]) -> dict[str, Any]:
+    raw = config["cleanup"]
+
+    def boolean(name: str) -> bool:
+        value = raw.get(name)
+        if not isinstance(value, bool):
+            raise AgentCtlError(f"Cleanup setting {name!r} must be true or false.")
+        return value
+
+    def hours(name: str) -> float:
+        value = raw.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise AgentCtlError(
+                f"Cleanup setting {name!r} must be a non-negative number."
+            )
+        return float(value)
+
+    return {
+        "enabled": boolean("enabled"),
+        "success_retention_hours": hours("success_retention_hours"),
+        "failure_retention_hours": hours("failure_retention_hours"),
+        "stop_terminal_immediately": boolean("stop_terminal_immediately"),
+    }
+
+
+def parse_timestamp(value: Any) -> datetime:
+    if not isinstance(value, str) or not value:
+        raise ValueError("timestamp is missing")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def terminal_result_updates(task: dict[str, Any]) -> dict[str, Any]:
+    phase = task.get("phase")
+    if phase in TERMINAL_TASK_PHASES:
+        return {"result_phase": task.get("result_phase") or phase}
+    return {}
+
+
+def cleanup_tasks(
+    *,
+    config: dict[str, Any] | None = None,
+    dry_run: bool = False,
+    current_time: datetime | None = None,
+) -> dict[str, Any]:
+    settings = cleanup_settings(config or load_config())
+    summary: dict[str, Any] = {
+        "enabled": settings["enabled"],
+        "stopped": 0,
+        "deleted": 0,
+        "missing": 0,
+        "errors": 0,
+    }
+    if not settings["enabled"]:
+        return summary
+
+    current_time = current_time or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    else:
+        current_time = current_time.astimezone(timezone.utc)
+
+    records = {record["name"]: record for record in list_sandboxes()}
+    tasks = sorted(load_state()["tasks"].values(), key=lambda item: item["created_at"])
+    for task in tasks:
+        phase = task.get("phase")
+        if phase not in TERMINAL_TASK_PHASES:
+            continue
+        sandbox = task["sandbox"]
+        record = records.get(sandbox)
+        if record is None:
+            prefix = "Would mark" if dry_run else "Marking"
+            print(f"{prefix} missing sandbox for terminal task {task['id']} as deleted.")
+            summary["missing"] += 1
+            if not dry_run:
+                update_task(
+                    task["id"],
+                    **terminal_result_updates(task),
+                    phase="deleted",
+                    deleted_at=now(),
+                    cleanup_missing=True,
+                    cleanup_error=None,
+                    cleanup_error_at=None,
+                )
+            continue
+
+        timestamp = task.get("finished_at") or task.get("created_at")
+        try:
+            completed_at = parse_timestamp(timestamp)
+        except (TypeError, ValueError) as exc:
+            message = f"invalid cleanup timestamp for {task['id']}: {exc}"
+            print(f"Warning: {message}", file=sys.stderr)
+            summary["errors"] += 1
+            if not dry_run:
+                update_task(task["id"], cleanup_error=message, cleanup_error_at=now())
+            continue
+
+        retention = (
+            settings["success_retention_hours"]
+            if phase in SUCCESS_TASK_PHASES
+            else settings["failure_retention_hours"]
+        )
+        expired = (current_time - completed_at).total_seconds() >= retention * 3600
+        sandbox_phase = str(record.get("phase", "")).lower()
+        action: str | None = None
+        if expired:
+            action = "delete"
+        elif settings["stop_terminal_immediately"] and sandbox_phase == "ready":
+            action = "stop"
+        elif (
+            settings["stop_terminal_immediately"]
+            and sandbox_phase == "stopped"
+            and not task.get("sandbox_stopped_at")
+            and not dry_run
+        ):
+            update_task(task["id"], sandbox_stopped_at=now())
+
+        if action is None:
+            continue
+        if dry_run:
+            print(f"Would {action} sandbox {sandbox} for terminal task {task['id']}.")
+            summary[f"{action}ped" if action == "stop" else "deleted"] += 1
+            continue
+        try:
+            run(openshell("sandbox", action, sandbox), capture_error=True)
+        except AgentCtlError as exc:
+            message = str(exc)
+            print(f"Warning: cleanup failed for {task['id']}: {message}", file=sys.stderr)
+            update_task(task["id"], cleanup_error=message, cleanup_error_at=now())
+            summary["errors"] += 1
+            continue
+        if action == "stop":
+            update_task(
+                task["id"],
+                sandbox_stopped_at=task.get("sandbox_stopped_at") or now(),
+                cleanup_error=None,
+                cleanup_error_at=None,
+            )
+            summary["stopped"] += 1
+        else:
+            update_task(
+                task["id"],
+                **terminal_result_updates(task),
+                phase="deleted",
+                deleted_at=now(),
+                cleanup_error=None,
+                cleanup_error_at=None,
+            )
+            summary["deleted"] += 1
+    return summary
+
+
+@contextmanager
+def task_sandbox_access(task: dict[str, Any]):
+    if task.get("phase") == "deleted" or task.get("deleted_at"):
+        raise AgentCtlError(f"Task {task['id']} sandbox has been deleted.")
+    started_here = False
+    if task.get("sandbox_stopped_at"):
+        records = {record["name"]: record for record in list_sandboxes()}
+        record = records.get(task["sandbox"])
+        if record is None:
+            raise AgentCtlError(f"Task {task['id']} sandbox is missing.")
+        if str(record.get("phase", "")).lower() == "stopped":
+            run(openshell("sandbox", "start", task["sandbox"]))
+            started_here = True
+    try:
+        yield
+    finally:
+        if started_here:
+            try:
+                run(openshell("sandbox", "stop", task["sandbox"]))
+            except AgentCtlError as exc:
+                print(
+                    f"Warning: could not re-stop sandbox {task['sandbox']}: {exc}",
+                    file=sys.stderr,
+                )
+
+
+def cmd_task_list(_: argparse.Namespace) -> None:
+    tasks = load_state()["tasks"]
+    if not tasks:
+        print("No tasks recorded.")
+        return
+    print(f"{'TASK':<16} {'PROJECT':<14} {'PHASE':<12} BRANCH")
+    for task in sorted(tasks.values(), key=lambda item: item["created_at"], reverse=True):
+        print(
+            f"{task['id']:<16} {task['project']:<14} "
+            f"{task['phase']:<12} {task['branch']}"
+        )
+
+
+def cmd_task_open(args: argparse.Namespace) -> None:
+    task = require_task(args.task)
+    if task["phase"] == "stopped":
+        run(openshell("sandbox", "start", task["sandbox"]))
+        update_task(task["id"], phase="ready")
+    workdir = f"{REMOTE_ROOT}/{task['project']}"
+    model = project_settings(load_config(), task["project"])["model"]
+    interactive = (
+        build_codex_auth_script()
+        + 'trap \'rm -f "$CODEX_HOME/auth.json"\' EXIT; '
+        + f'codex --model {shlex.quote(model)} --sandbox danger-full-access'
+    )
+    with task_sandbox_access(task):
+        exec_in(
+            task["sandbox"],
+            ["/bin/bash", "-lc", interactive],
+            workdir=workdir,
+            tty=True,
+        )
+
+
+def cmd_task_logs(args: argparse.Namespace) -> None:
+    task = require_task(args.task)
+    command = ["tail", "-n", str(args.lines)]
+    if args.follow:
+        command.append("-f")
+    command.append(LOG_PATH)
+    with task_sandbox_access(task):
+        exec_in(task["sandbox"], command)
+
+
+def cmd_task_stop(args: argparse.Namespace) -> None:
+    task = require_task(args.task)
+    run(openshell("sandbox", "stop", task["sandbox"]))
+    update_task(
+        task["id"],
+        **terminal_result_updates(task),
+        phase="stopped",
+        manually_stopped_at=now(),
+    )
+    print(f"Stopped {task['id']}; its workspace is retained.")
+
+
+def cmd_task_delete(args: argparse.Namespace) -> None:
+    task = require_task(args.task)
+    if not args.yes:
+        answer = input(
+            f"Delete sandbox {task['sandbox']} and its workspace permanently? [y/N] "
+        )
+        if answer.strip().lower() not in {"y", "yes"}:
+            print("Cancelled.")
+            return
+    run(openshell("sandbox", "delete", task["sandbox"]))
+    update_task(
+        task["id"],
+        **terminal_result_updates(task),
+        phase="deleted",
+        deleted_at=now(),
+    )
+    print(f"Deleted sandbox for {task['id']}. The Git branch is not deleted from GitHub.")
+
+
+def cmd_task_cleanup(args: argparse.Namespace) -> None:
+    with file_lock(poll_lock_path(), blocking=False):
+        summary = cleanup_tasks(dry_run=args.dry_run)
+    if not summary["enabled"]:
+        print("Automatic cleanup is disabled in the agentctl config.")
+        return
+    prefix = "Cleanup dry run" if args.dry_run else "Cleanup complete"
+    print(
+        f"{prefix}: {summary['stopped']} stopped, {summary['deleted']} deleted, "
+        f"{summary['missing']} already missing, {summary['errors']} errors."
+    )
+
+
+def task_completion(task: dict[str, Any]) -> dict[str, Any] | None:
+    script = (
+        f'if [ -f {FINISHED_PATH} ]; then '
+        'printf "finished\\n"; '
+        f'cat {EXIT_CODE_PATH}; '
+        f'if [ -f {NO_CHANGES_PATH} ]; then echo 1; else echo 0; fi; '
+        f'if [ -f {PR_URL_PATH} ]; then cat {PR_URL_PATH}; fi; '
+        'else echo running; fi'
+    )
+    result = exec_capture(task["sandbox"], ["/bin/bash", "-lc", script], check=False)
+    if result.returncode != 0:
+        return None
+    lines = result.stdout.splitlines()
+    if not lines or lines[0] != "finished":
+        return None
+    try:
+        exit_code = int(lines[1])
+    except (IndexError, ValueError) as exc:
+        raise AgentCtlError(f"Task {task['id']} has an invalid completion marker.") from exc
+    return {
+        "exit_code": exit_code,
+        "no_changes": len(lines) > 2 and lines[2] == "1",
+        "pr_url": lines[3] if len(lines) > 3 else None,
+    }
+
+
+def issue_record_for_task(task: dict[str, Any]) -> dict[str, Any] | None:
+    issue_key = task.get("issue_key")
+    if not issue_key:
+        return None
+    return load_state()["issues"].get(issue_key)
+
+
+def comment_once_for_failure(
+    task: dict[str, Any],
+    issue: dict[str, Any],
+    message: str,
+    *,
+    sandbox_retained: bool | None = True,
+) -> None:
+    commented = set(issue.get("failure_commented_tasks", []))
+    if task["id"] in commented:
+        return
+    if sandbox_retained is True:
+        sandbox_note = "The sandbox was retained."
+    elif sandbox_retained is False:
+        sandbox_note = "No sandbox was created."
+    else:
+        sandbox_note = "Any sandbox that was created was retained."
+    body = (
+        f"agentctl task `{task['id']}` {message} {sandbox_note} "
+        f"Retry from the trusted host with `agentctl issue retry "
+        f"{issue['repo']}#{issue['number']}`."
+    )
+    try:
+        post_issue_comment(issue, body)
+    except AgentCtlError as exc:
+        print(f"Warning: cannot comment on {issue['repo']}#{issue['number']}: {exc}")
+        return
+    commented.add(task["id"])
+    update_issue(issue["issue_key"], failure_commented_tasks=sorted(commented))
+
+
+def comment_once_for_success(
+    task: dict[str, Any], issue: dict[str, Any], pr_url: str
+) -> None:
+    if (
+        issue.get("success_commented_task") == task["id"]
+        and issue.get("success_commented_pr_url") == pr_url
+    ):
+        return
+    body = f"agentctl completed task `{task['id']}`. Pull request: {pr_url}"
+    try:
+        post_issue_comment(issue, body)
+    except AgentCtlError as exc:
+        print(f"Warning: cannot comment on {issue['repo']}#{issue['number']}: {exc}")
+        return
+    update_issue(
+        issue["issue_key"],
+        success_commented_task=task["id"],
+        success_commented_pr_url=pr_url,
+    )
+
+
+def is_github_pr_url(value: Any) -> bool:
+    return bool(
+        isinstance(value, str)
+        and re.fullmatch(
+            r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+",
+            value,
+        )
+    )
+
+
+def retry_pending_issue_comments() -> None:
+    state = load_state()
+    for issue in state["issues"].values():
+        task_id = issue.get("task_id")
+        task = state["tasks"].get(task_id) if task_id else None
+        if not task:
+            continue
+        if (
+            issue.get("status") == "running"
+            and issue.get("start_commented_task") != task_id
+        ):
+            body = (
+                f"agentctl started task `{task_id}` on branch `{task['branch']}`. "
+                "A pull request will be linked here after successful completion."
+            )
+            try:
+                post_issue_comment(issue, body)
+                update_issue(issue["issue_key"], start_commented_task=task_id)
+            except AgentCtlError as exc:
+                print(
+                    f"Warning: cannot comment on {issue['repo']}#{issue['number']}: {exc}"
+                )
+        elif issue.get("status") == "failed":
+            comment_once_for_failure(task, issue, "failed during execution or publishing.")
+        elif issue.get("status") == "no-changes":
+            comment_once_for_failure(task, issue, "finished without changes or a pull request.")
+        elif issue.get("status") == "succeeded":
+            pr_url = issue.get("pr_url")
+            if not is_github_pr_url(pr_url):
+                completion = task_completion(task)
+                pr_url = completion.get("pr_url") if completion else None
+                if is_github_pr_url(pr_url):
+                    update_task(task_id, pr_url=pr_url)
+                    update_issue(issue["issue_key"], pr_url=pr_url)
+            if is_github_pr_url(pr_url):
+                comment_once_for_success(task, issue, pr_url)
+
+
+def reconcile_tasks(*, dry_run: bool = False) -> int:
+    state = load_state()
+    records = {record["name"]: record for record in list_sandboxes()}
+    for task in state["tasks"].values():
+        if task.get("phase") not in ACTIVE_TASK_PHASES:
+            continue
+        record = records.get(task["sandbox"])
+        issue = issue_record_for_task(task)
+        if record is None:
+            if not dry_run:
+                update_task(
+                    task["id"],
+                    phase="error",
+                    error="sandbox is missing",
+                    finished_at=now(),
+                )
+                if issue:
+                    update_issue(issue["issue_key"], status="failed", error="sandbox is missing")
+                    comment_once_for_failure(
+                        task,
+                        issue,
+                        "failed because its sandbox is missing.",
+                        sandbox_retained=False,
+                    )
+            continue
+        sandbox_phase = str(record.get("phase", "")).lower()
+        if sandbox_phase == "stopped":
+            if not dry_run:
+                update_task(task["id"], phase="stopped")
+                if issue:
+                    update_issue(issue["issue_key"], status="stopped")
+            continue
+        if sandbox_phase != "ready":
+            continue
+        completion = task_completion(task)
+        if completion is None:
+            continue
+        if completion["exit_code"] != 0:
+            phase = "failed"
+        elif completion["no_changes"]:
+            phase = "no-changes"
+        else:
+            phase = "succeeded"
+        if dry_run:
+            continue
+        updates = {
+            "phase": phase,
+            "exit_code": completion["exit_code"],
+            "finished_at": now(),
+        }
+        if completion["pr_url"]:
+            updates["pr_url"] = completion["pr_url"]
+        update_task(task["id"], **updates)
+        if issue:
+            issue_updates = {
+                "status": phase,
+                "exit_code": completion["exit_code"],
+                "finished_at": now(),
+            }
+            if completion["pr_url"]:
+                issue_updates["pr_url"] = completion["pr_url"]
+            update_issue(issue["issue_key"], **issue_updates)
+            if phase == "failed":
+                comment_once_for_failure(task, issue, "failed during execution or publishing.")
+            elif phase == "no-changes":
+                comment_once_for_failure(task, issue, "finished without changes or a pull request.")
+            elif phase == "succeeded" and completion["pr_url"]:
+                comment_once_for_success(task, issue, completion["pr_url"])
+    latest = load_state()
+    return sum(
+        1
+        for task in latest["tasks"].values()
+        if task.get("phase") in ACTIVE_TASK_PHASES
+    )
+
+
+def sync_discovered_issues(
+    discovered: list[dict[str, Any]], *, dry_run: bool = False
+) -> list[dict[str, Any]]:
+    if dry_run:
+        return discovered
+    discovered_keys = {item["issue_key"] for item in discovered}
+    with file_lock(state_lock_path()):
+        state = load_state()
+        timestamp = now()
+        for item in discovered:
+            key = item["issue_key"]
+            record = state["issues"].get(key)
+            snapshot = {
+                "issue_key": key,
+                "repo": item["repo"],
+                "number": item["number"],
+                "title": item["title"],
+                "body": item.get("body"),
+                "labels": item.get("labels", []),
+                "html_url": item["html_url"],
+                "github_created_at": item.get("created_at"),
+                "last_seen_at": timestamp,
+                "updated_at": timestamp,
+            }
+            if record is None:
+                snapshot.update(
+                    {
+                        "status": "queued",
+                        "attempts": [],
+                        "created_at": timestamp,
+                    }
+                )
+                state["issues"][key] = snapshot
+            else:
+                record.update(snapshot)
+                if record.get("status") == "canceled" and not record.get("attempts"):
+                    record["status"] = "queued"
+        for key, record in state["issues"].items():
+            if key not in discovered_keys and record.get("status") == "queued":
+                record["status"] = "canceled"
+                record["updated_at"] = timestamp
+        write_json(STATE_PATH, state)
+    return [
+        record
+        for record in load_state()["issues"].values()
+        if record.get("status") == "queued" and record["issue_key"] in discovered_keys
+    ]
+
+
+def ensure_project_for_issue(issue: dict[str, Any]) -> str | None:
+    config = load_config()
+    existing = find_project_for_repo(config, issue["repo"])
+    if existing:
+        return existing
+    metadata = monitor_json(f"repos/{issue['repo']}")
+    if metadata.get("archived"):
+        update_issue(issue["issue_key"], status="ineligible", error="repository is archived")
+        return None
+    with file_lock(config_lock_path()):
+        config = load_config()
+        existing = find_project_for_repo(config, issue["repo"])
+        if existing:
+            return existing
+        name = automatic_project_name(config, issue["repo"])
+        config["projects"][name] = {
+            "repo": issue["repo"],
+            "base_branch": metadata.get("default_branch") or "main",
+            "setup": None,
+            "check": None,
+            "image": None,
+            "cpu": None,
+            "memory": None,
+            "model": None,
+            "providers": [],
+            "auto_discovered": True,
+            "github_repo_id": metadata.get("id"),
+        }
+        write_json(CONFIG_PATH, config)
+    print(f"Auto-registered project '{name}' ({issue['repo']})")
+    return name
+
+
+def launch_issue_task(issue: dict[str, Any], project: str) -> bool:
+    prompt = build_issue_prompt(issue)
+    branch_slug = f"issue-{issue['number']}-{issue['title']}"
+    metadata = {
+        "source": "github-issue",
+        "issue_key": issue["issue_key"],
+        "issue_url": issue["html_url"],
+        "issue_number": issue["number"],
+    }
+    task = allocate_task(
+        project,
+        prompt,
+        branch_slug,
+        metadata=metadata,
+        issue_key=issue["issue_key"],
+    )
+    args = argparse.Namespace(
+        project=project,
+        prompt=prompt,
+        branch_slug=branch_slug,
+        prepare_only=False,
+        no_push=False,
+        no_pr=False,
+        dry_run=False,
+        allocated_task=task,
+        pr_title=f"Issue #{issue['number']}: {one_line(issue['title'])}",
+        pr_body=(
+            f"Closes #{issue['number']}\n\nIssue: {issue['html_url']}\n\n"
+            f"Automated by agentctl for task {task['id']}."
+        ),
+    )
+    try:
+        cmd_task_start(args)
+    except AgentCtlError as exc:
+        update_task(task["id"], phase="error", error=str(exc), finished_at=now())
+        update_issue(issue["issue_key"], status="failed", error=str(exc))
+        refreshed = load_state()["issues"][issue["issue_key"]]
+        try:
+            retained: bool | None = any(
+                record["name"] == task["sandbox"] for record in list_sandboxes()
+            )
+        except AgentCtlError:
+            retained = None
+        comment_once_for_failure(
+            task,
+            refreshed,
+            "failed while starting.",
+            sandbox_retained=retained,
+        )
+        print(f"Failed to start {task['id']}: {exc}")
+        return False
+    update_issue(issue["issue_key"], status="running", started_at=now())
+    comment = (
+        f"agentctl started task `{task['id']}` on branch `{task['branch']}`. "
+        "A pull request will be linked here after successful completion."
+    )
+    try:
+        post_issue_comment(issue, comment)
+        update_issue(issue["issue_key"], start_commented_task=task["id"])
+    except AgentCtlError as exc:
+        print(f"Warning: cannot comment on {issue['repo']}#{issue['number']}: {exc}")
+    return True
+
+
+def cmd_issue_poll(args: argparse.Namespace) -> None:
+    with file_lock(poll_lock_path(), blocking=False):
+        require_providers_v2()
+        config = load_config()
+        settings = issue_settings(config)
+        if args.dry_run:
+            records = {record["name"]: record for record in list_sandboxes()}
+            if ISSUE_MONITOR_SANDBOX not in records:
+                raise AgentCtlError("Issue monitor sandbox does not exist.")
+        else:
+            ensure_issue_monitor(config)
+        active = reconcile_tasks(dry_run=args.dry_run)
+        if not args.dry_run:
+            retry_pending_issue_comments()
+        try:
+            cleanup_tasks(config=config, dry_run=args.dry_run)
+        except AgentCtlError as exc:
+            print(f"Warning: sandbox cleanup skipped: {exc}", file=sys.stderr)
+        discovered = search_assigned_issues(settings, dry_run=args.dry_run)
+        if args.dry_run:
+            print(f"Would consider {len(discovered)} assigned issue(s); {active} active task(s).")
+            for issue in discovered:
+                print(f"- {issue['repo']}#{issue['number']}: {issue['title']}")
+            return
+        queued = sync_discovered_issues(discovered)
+        available = max(0, int(settings.get("max_active", 3)) - active)
+        queued.sort(key=lambda item: item.get("github_created_at") or item["created_at"])
+        started = 0
+        for issue in queued:
+            if available <= 0:
+                break
+            project = ensure_project_for_issue(issue)
+            if not project:
+                continue
+            if launch_issue_task(issue, project):
+                available -= 1
+                started += 1
+        remaining = sum(
+            1 for issue in load_state()["issues"].values() if issue.get("status") == "queued"
+        )
+        print(
+            f"Issue poll complete: {len(discovered)} assigned, {started} started, "
+            f"{remaining} queued, {active + started} active."
+        )
+
+
+def cmd_issue_list(_: argparse.Namespace) -> None:
+    issues = load_state()["issues"].values()
+    if not issues:
+        print("No GitHub issues recorded.")
+        return
+    print(f"{'ISSUE':<48} {'STATUS':<12} TASK")
+    for issue in sorted(issues, key=lambda item: item.get("created_at", ""), reverse=True):
+        reference = f"{issue['repo']}#{issue['number']}"
+        print(f"{reference:<48} {issue.get('status', '?'):<12} {issue.get('task_id', '-')}")
+
+
+def cmd_issue_retry(args: argparse.Namespace) -> None:
+    repo, number = issue_reference(args.issue)
+    with file_lock(state_lock_path()):
+        state = load_state()
+        match = next(
+            (
+                issue
+                for issue in state["issues"].values()
+                if issue.get("repo", "").casefold() == repo.casefold()
+                and int(issue.get("number", -1)) == number
+            ),
+            None,
+        )
+        if match is None:
+            raise AgentCtlError(f"Issue {repo}#{number} is not recorded.")
+        if match.get("status") in {"starting", "running", "succeeded"}:
+            raise AgentCtlError(f"Issue is already {match['status']}.")
+        match["status"] = "queued"
+        match.pop("error", None)
+        match.pop("task_id", None)
+        match["updated_at"] = now()
+        write_json(STATE_PATH, state)
+    print(f"Queued {repo}#{number} for a new attempt.")
+
+
+def systemd_unit_text(interval: int) -> tuple[str, str]:
+    executable = Path(shutil.which("agentctl") or sys.argv[0]).resolve()
+    service = "\n".join(
+        [
+            "[Unit]",
+            "Description=Poll GitHub issues assigned to the agentctl account",
+            "After=network-online.target",
+            "Wants=network-online.target",
+            "",
+            "[Service]",
+            "Type=oneshot",
+            f"ExecStart={executable} issue poll",
+            "TimeoutStartSec=15min",
+            "",
+        ]
+    )
+    timer = "\n".join(
+        [
+            "[Unit]",
+            "Description=Poll GitHub for agentctl issue assignments",
+            "",
+            "[Timer]",
+            "OnBootSec=30s",
+            f"OnUnitActiveSec={interval}s",
+            "RandomizedDelaySec=5s",
+            "Persistent=true",
+            "Unit=agentctl-issues.service",
+            "",
+            "[Install]",
+            "WantedBy=timers.target",
+            "",
+        ]
+    )
+    return service, timer
+
+
+def cmd_issue_enable(args: argparse.Namespace) -> None:
+    if args.interval < 30:
+        raise AgentCtlError("Issue polling interval must be at least 30 seconds.")
+    if args.max_active < 1:
+        raise AgentCtlError("Maximum active tasks must be at least 1.")
+    with file_lock(config_lock_path()):
+        config = load_config()
+        identity = config["issues"]
+        config["issues"] = {
+            "enabled": True,
+            "org": identity["org"],
+            "assignee": identity["assignee"],
+            "provider": args.provider,
+            "interval_seconds": args.interval,
+            "max_active": args.max_active,
+            "auto_register": True,
+            "comment_on_start": True,
+            "comment_on_failure": True,
+            "close_on_merge": True,
+        }
+        write_json(CONFIG_PATH, config)
+    ensure_issue_monitor(load_config(), update_policy=True)
+    service, timer = systemd_unit_text(args.interval)
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    (SYSTEMD_USER_DIR / "agentctl-issues.service").write_text(service, encoding="utf-8")
+    (SYSTEMD_USER_DIR / "agentctl-issues.timer").write_text(timer, encoding="utf-8")
+    run(["systemctl", "--user", "daemon-reload"])
+    run(["systemctl", "--user", "enable", "--now", "agentctl-issues.timer"])
+    linger = run_capture(
+        ["loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value"],
+        check=False,
+    )
+    if linger.stdout.strip().lower() != "yes":
+        username = pwd.getpwuid(os.getuid()).pw_name
+        print(
+            f"Warning: enable polling after logout with: sudo loginctl enable-linger {username}"
+        )
+    print(
+        f"Enabled issue polling for {identity['org']}, "
+        f"assignee {identity['assignee']}, "
+        f"every {args.interval}s (max {args.max_active} active tasks)."
+    )
+
+
+def cmd_issue_disable(_: argparse.Namespace) -> None:
+    with file_lock(config_lock_path()):
+        config = load_config()
+        config["issues"]["enabled"] = False
+        write_json(CONFIG_PATH, config)
+    run_capture(
+        ["systemctl", "--user", "disable", "--now", "agentctl-issues.timer"],
+        check=False,
+        announce=True,
+    )
+    records = {record["name"]: record for record in list_sandboxes()}
+    if ISSUE_MONITOR_SANDBOX in records:
+        run(openshell("sandbox", "stop", ISSUE_MONITOR_SANDBOX))
+    print("Disabled issue polling; issue state and task sandboxes were retained.")
+
+
+def parser() -> argparse.ArgumentParser:
+    root = argparse.ArgumentParser(
+        prog="agentctl",
+        description="Launch one Codex task per OpenShell sandbox and Git branch.",
+    )
+    root.add_argument("--version", action="version", version=f"%(prog)s {APP_VERSION}")
+    commands = root.add_subparsers(dest="command", required=True)
+
+    init = commands.add_parser("init", help="Create global configuration")
+    init.add_argument("--image", default="base")
+    init.add_argument("--cpu", default="2")
+    init.add_argument("--memory", default="4Gi")
+    init.add_argument("--model", default=DEFAULT_MODEL)
+    init.add_argument(
+        "--provider", action="append", default=[], help="OpenShell provider name; repeatable"
+    )
+    init.add_argument("--issue-org", required=True, help="GitHub organization to monitor")
+    init.add_argument(
+        "--issue-assignee", required=True, help="GitHub account assigned automated work"
+    )
+    init.add_argument("--force", action="store_true")
+    init.set_defaults(func=cmd_init)
+
+    project = commands.add_parser("project", help="Manage projects")
+    project_commands = project.add_subparsers(dest="project_command", required=True)
+    add = project_commands.add_parser("add", help="Register a GitHub project")
+    add.add_argument("name")
+    add.add_argument("--repo", required=True, help="GitHub OWNER/REPO or URL")
+    add.add_argument("--base-branch", default="main")
+    add.add_argument("--setup", help="Trusted shell command run after cloning")
+    add.add_argument(
+        "--check",
+        help="Verification command prompted and enforced before commit/push",
+    )
+    add.add_argument("--image")
+    add.add_argument("--cpu")
+    add.add_argument("--memory")
+    add.add_argument("--model")
+    add.add_argument(
+        "--provider", action="append", default=[], help="Additional provider; repeatable"
+    )
+    add.add_argument("--force", action="store_true")
+    add.set_defaults(func=cmd_project_add)
+    project_list = project_commands.add_parser("list", help="List registered projects")
+    project_list.set_defaults(func=cmd_project_list)
+
+    task = commands.add_parser("task", help="Manage agent tasks")
+    task_commands = task.add_subparsers(dest="task_command", required=True)
+    start = task_commands.add_parser("start", help="Create a sandbox and launch Codex")
+    start.add_argument("project")
+    start.add_argument("prompt")
+    start.add_argument("--branch-slug")
+    start.add_argument("--prepare-only", action="store_true")
+    start.add_argument(
+        "--no-push",
+        action="store_true",
+        help="Commit successful changes locally without pushing the task branch",
+    )
+    start.add_argument(
+        "--no-pr",
+        action="store_true",
+        help="Push successful changes without opening a pull request",
+    )
+    start.add_argument("--dry-run", action="store_true")
+    start.set_defaults(func=cmd_task_start)
+    task_list = task_commands.add_parser("list", help="List recorded tasks")
+    task_list.set_defaults(func=cmd_task_list)
+    task_open = task_commands.add_parser("open", help="Open Codex interactively")
+    task_open.add_argument("task")
+    task_open.set_defaults(func=cmd_task_open)
+    logs = task_commands.add_parser("logs", help="Show background agent output")
+    logs.add_argument("task")
+    logs.add_argument("--lines", type=int, default=200)
+    logs.add_argument("--follow", "-f", action="store_true")
+    logs.set_defaults(func=cmd_task_logs)
+    stop = task_commands.add_parser("stop", help="Stop compute but retain the workspace")
+    stop.add_argument("task")
+    stop.set_defaults(func=cmd_task_stop)
+    delete = task_commands.add_parser("delete", help="Delete a task sandbox")
+    delete.add_argument("task")
+    delete.add_argument("--yes", action="store_true")
+    delete.set_defaults(func=cmd_task_delete)
+    cleanup = task_commands.add_parser(
+        "cleanup", help="Stop and delete terminal task sandboxes using retention policy"
+    )
+    cleanup.add_argument("--dry-run", action="store_true")
+    cleanup.set_defaults(func=cmd_task_cleanup)
+
+    issue = commands.add_parser("issue", help="Automate tasks from assigned GitHub issues")
+    issue_commands = issue.add_subparsers(dest="issue_command", required=True)
+    issue_enable = issue_commands.add_parser(
+        "enable", help="Start assigned-issue polling configured during init"
+    )
+    issue_enable.add_argument("--provider", default="github")
+    issue_enable.add_argument("--interval", type=int, default=60)
+    issue_enable.add_argument("--max-active", type=int, default=3)
+    issue_enable.set_defaults(func=cmd_issue_enable)
+    issue_poll = issue_commands.add_parser("poll", help="Run one issue polling cycle")
+    issue_poll.add_argument("--dry-run", action="store_true")
+    issue_poll.set_defaults(func=cmd_issue_poll)
+    issue_list = issue_commands.add_parser("list", help="List recorded issue work")
+    issue_list.set_defaults(func=cmd_issue_list)
+    issue_retry = issue_commands.add_parser("retry", help="Queue a failed issue again")
+    issue_retry.add_argument("issue", help="OWNER/REPO#NUMBER")
+    issue_retry.set_defaults(func=cmd_issue_retry)
+    issue_disable = issue_commands.add_parser("disable", help="Stop issue polling")
+    issue_disable.set_defaults(func=cmd_issue_disable)
+    return root
+
+
+def main() -> int:
+    try:
+        args = parser().parse_args()
+        args.func(args)
+        return 0
+    except AgentCtlError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
